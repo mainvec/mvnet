@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,11 +18,12 @@ import (
 
 // Config holds ICE agent configuration.
 type Config struct {
-	STUNServers       []string      // STUN servers for server-reflexive candidate discovery.
-	CheckTimeout      time.Duration // Per-check response timeout (default 3s).
-	NominationTimeout time.Duration // How long controlled agent waits for nomination (default 10s).
-	MaxChecks         int           // Maximum candidate pairs to check (default 20).
-	ExcludeSubnets    []*net.IPNet  // Subnets to exclude from host candidates (e.g., TUN/overlay).
+	STUNServers              []string      // STUN servers for server-reflexive candidate discovery.
+	CheckTimeout             time.Duration // Per-check response timeout (default 1.5s).
+	NominationTimeout        time.Duration // How long controlled agent waits for nomination (default 10s).
+	MaxChecks                int           // Maximum candidate pairs to check (default 64).
+	ExcludeSubnets           []*net.IPNet  // Subnets to exclude from host candidates (e.g., TUN/overlay).
+	AllowUnauthenticatedSTUN bool          // If true, accept STUN checks without USERNAME/MESSAGE-INTEGRITY (v0.4.1 compat).
 }
 
 const (
@@ -69,6 +71,9 @@ type Agent struct {
 
 	readers      map[*net.UDPConn]*socketReader
 	readersWg    sync.WaitGroup
+	triggeredWg  sync.WaitGroup
+	triggered    map[pairKey]bool
+	validPairCh  chan *CandidatePair
 	nominationCh chan *CandidatePair
 	mu           sync.RWMutex
 	logMu        sync.RWMutex
@@ -78,7 +83,7 @@ type Agent struct {
 // NewAgent creates a new ICE agent with the given configuration and role.
 func NewAgent(config Config, role AgentRole) *Agent {
 	var tieBreaker uint64
-	binary.Read(rand.Reader, binary.BigEndian, &tieBreaker)
+	_ = binary.Read(rand.Reader, binary.BigEndian, &tieBreaker)
 
 	return &Agent{
 		config:        config,
@@ -87,6 +92,8 @@ func NewAgent(config Config, role AgentRole) *Agent {
 		localUfrag:    generateCredential(8),
 		localPassword: generateCredential(24),
 		readers:       make(map[*net.UDPConn]*socketReader),
+		triggered:     make(map[pairKey]bool),
+		validPairCh:   make(chan *CandidatePair, 32),
 		nominationCh:  make(chan *CandidatePair, 1),
 		logf:          func(format string, args ...any) { log.Printf("[ice] "+format, args...) },
 	}
@@ -632,8 +639,17 @@ func (a *Agent) performConnectivityCheck(ctx context.Context, pair *CandidatePai
 	respCh := reader.registerPending(req.transID)
 	defer reader.unregisterPending(req.transID)
 
+	a.mu.RLock()
+	remotePwd := a.remotePassword
+	a.mu.RUnlock()
+
 	remoteAddr := pair.Remote.addr()
-	reqData := req.marshal()
+	var reqData []byte
+	if remotePwd != "" {
+		reqData = req.marshalSigned(remotePwd)
+	} else {
+		reqData = req.marshal()
+	}
 
 	// Send initial request.
 	if _, err := pair.Local.Conn.WriteToUDP(reqData, remoteAddr); err != nil {
@@ -778,8 +794,9 @@ func (a *Agent) stopReaders() {
 	}
 	a.mu.Unlock()
 
-	// Wait for all reader goroutines to exit.
+	// Wait for all reader and triggered-check goroutines to exit.
 	a.readersWg.Wait()
+	a.triggeredWg.Wait()
 
 	// Reset deadlines so sockets are clean for post-ICE use.
 	a.mu.Lock()
@@ -787,6 +804,7 @@ func (a *Agent) stopReaders() {
 		conn.SetReadDeadline(time.Time{})
 	}
 	a.readers = make(map[*net.UDPConn]*socketReader)
+	a.triggered = make(map[pairKey]bool)
 	a.mu.Unlock()
 }
 
@@ -823,8 +841,17 @@ func (sr *socketReader) readLoop(ctx context.Context) {
 
 		switch msg.msgType {
 		case stunBindingRequest:
-			sr.agent.handleBindingRequest(sr.conn, msg, remoteAddr)
+			sr.agent.handleBindingRequest(ctx, sr.conn, msg, remoteAddr)
 		case stunBindingResponse:
+			sr.agent.mu.RLock()
+			allowUnauth := sr.agent.config.AllowUnauthenticatedSTUN
+			remotePwd := sr.agent.remotePassword
+			sr.agent.mu.RUnlock()
+			if !allowUnauth && !msg.verifyIntegrity(remotePwd) {
+				sr.agent.debugf("dropped unauthenticated binding response from %s", remoteAddr)
+				continue
+			}
+
 			sr.mu.Lock()
 			if ch, ok := sr.pending[msg.transID]; ok {
 				select {
@@ -852,9 +879,42 @@ func (sr *socketReader) unregisterPending(transID [12]byte) {
 	sr.mu.Unlock()
 }
 
-// handleBindingRequest processes an incoming STUN binding request and sends a response.
-func (a *Agent) handleBindingRequest(conn *net.UDPConn, req *stunMessage, remoteAddr *net.UDPAddr) {
-	// Build response with XOR-MAPPED-ADDRESS.
+// handleBindingRequest authenticates an incoming STUN binding request, sends a
+// signed binding response, learns peer-reflexive (prflx) candidates, schedules
+// triggered checks, and handles USE-CANDIDATE nominations.
+func (a *Agent) handleBindingRequest(ctx context.Context, conn *net.UDPConn, req *stunMessage, remoteAddr *net.UDPAddr) {
+	a.mu.RLock()
+	allowUnauth := a.config.AllowUnauthenticatedSTUN
+	localUfrag := a.localUfrag
+	localPwd := a.localPassword
+	remoteUfrag := a.remoteUfrag
+	remotePwd := a.remotePassword
+	role := a.role
+	a.mu.RUnlock()
+
+	if !allowUnauth {
+		username, hasUser := req.getUsername()
+		if !hasUser {
+			a.debugf("rejected STUN binding request from %s: missing USERNAME", remoteAddr)
+			return
+		}
+		if remoteUfrag != "" {
+			expected := localUfrag + ":" + remoteUfrag
+			if username != expected {
+				a.debugf("rejected STUN binding request from %s: invalid USERNAME %q", remoteAddr, username)
+				return
+			}
+		} else if !strings.HasPrefix(username, localUfrag+":") {
+			a.debugf("rejected STUN binding request from %s: unexpected USERNAME prefix %q", remoteAddr, username)
+			return
+		}
+		if !req.verifyIntegrity(localPwd) {
+			a.debugf("rejected STUN binding request from %s: invalid MESSAGE-INTEGRITY", remoteAddr)
+			return
+		}
+	}
+
+	// Build response with XOR-MAPPED-ADDRESS and sign with our local password.
 	resp := &stunMessage{
 		msgType: stunBindingResponse,
 		cookie:  stunMagicCookie,
@@ -862,30 +922,180 @@ func (a *Agent) handleBindingRequest(conn *net.UDPConn, req *stunMessage, remote
 	}
 	resp.attributes = append(resp.attributes, createXorMappedAddressAttribute(remoteAddr, req.transID))
 
-	if _, err := conn.WriteToUDP(resp.marshal(), remoteAddr); err != nil {
-		a.logf("send binding response failed: %v", err)
+	var respBytes []byte
+	if localPwd != "" {
+		respBytes = resp.marshalSigned(localPwd)
+	} else {
+		respBytes = resp.marshal()
+	}
+
+	if _, err := conn.WriteToUDP(respBytes, remoteAddr); err != nil {
+		a.debugf("send binding response failed: %v", err)
 		return
 	}
 
+	// Learn peer-reflexive (prflx) candidate if this authenticated request came
+	// from an endpoint not present in signaled remote candidates.
+	remoteCand := a.learnOrFindRemoteCandidate(remoteAddr, req)
+
+	// Schedule a triggered connectivity check back to remoteAddr (RFC 8445 §7.3.1.4).
+	if remoteCand != nil && remotePwd != "" {
+		a.scheduleTriggeredCheck(ctx, conn, remoteCand)
+	}
+
 	// Handle USE-CANDIDATE (nomination from controlling agent).
-	if req.hasAttribute(stunAttrUseCandidate) && a.role == RoleControlled {
+	if req.hasAttribute(stunAttrUseCandidate) && role == RoleControlled {
 		a.handleNomination(conn, remoteAddr)
 	}
 }
 
+// learnOrFindRemoteCandidate looks up remoteAddr in remoteCandidates; if absent,
+// it creates and records a CandidatePeerReflexive remote candidate.
+func (a *Agent) learnOrFindRemoteCandidate(remoteAddr *net.UDPAddr, req *stunMessage) *Candidate {
+	rAddr, ok := canonicalAddr(remoteAddr.IP)
+	if !ok {
+		return nil
+	}
+
+	a.mu.Lock()
+	for _, rc := range a.remoteCandidates {
+		rcAddr, rcOK := canonicalAddr(rc.Address)
+		if rcOK && rcAddr == rAddr && rc.Port == remoteAddr.Port {
+			a.mu.Unlock()
+			return rc
+		}
+	}
+
+	ipCopy := make(net.IP, len(remoteAddr.IP))
+	copy(ipCopy, remoteAddr.IP)
+	prflx := &Candidate{
+		Type:       CandidatePeerReflexive,
+		Foundation: fmt.Sprintf("prflx_%s_%d", ipCopy.String(), remoteAddr.Port),
+		Component:  1,
+		Address:    ipCopy,
+		Port:       remoteAddr.Port,
+	}
+	if prio, hasPrio := req.getPriority(); hasPrio && prio > 0 {
+		prflx.Priority = prio
+	} else {
+		prflx.calculatePriority()
+	}
+
+	a.remoteCandidates = append(a.remoteCandidates, prflx)
+	a.mu.Unlock()
+	a.debugf("learned peer-reflexive candidate: %s", prflx.String())
+	return prflx
+}
+
+// scheduleTriggeredCheck triggers an immediate connectivity check back to remoteCand
+// on conn if one has not already been triggered or succeeded for this tuple.
+func (a *Agent) scheduleTriggeredCheck(ctx context.Context, conn *net.UDPConn, remoteCand *Candidate) {
+	rAddr, ok := canonicalAddr(remoteCand.Address)
+	if !ok {
+		return
+	}
+	key := pairKey{conn: conn, remoteIP: rAddr, remotePort: remoteCand.Port}
+
+	a.mu.Lock()
+	sr, readerActive := a.readers[conn]
+	if !readerActive {
+		a.mu.Unlock()
+		return
+	}
+	select {
+	case <-sr.stopCh:
+		a.mu.Unlock()
+		return
+	default:
+	}
+
+	if a.triggered[key] {
+		a.mu.Unlock()
+		return
+	}
+	for _, vp := range a.validPairs {
+		vpAddr, vpOK := canonicalAddr(vp.Remote.Address)
+		if vp.Local.Conn == conn && vpOK && vpAddr == rAddr && vp.Remote.Port == remoteCand.Port {
+			a.triggered[key] = true
+			a.mu.Unlock()
+			return
+		}
+	}
+
+	var localCand *Candidate
+	for _, lc := range a.localCandidates {
+		if lc.Conn == conn {
+			localCand = lc
+			if lc.Type == CandidateHost {
+				break
+			}
+		}
+	}
+	if localCand == nil {
+		a.mu.Unlock()
+		return
+	}
+
+	a.triggered[key] = true
+	pair := &CandidatePair{
+		Local:      localCand,
+		Remote:     remoteCand,
+		State:      PairStateInProgress,
+		Foundation: localCand.Foundation + "_" + remoteCand.Foundation,
+	}
+	pair.calculatePriority(a.role == RoleControlling)
+	a.triggeredWg.Add(1)
+	a.mu.Unlock()
+
+	go func() {
+		defer a.triggeredWg.Done()
+		trigCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-sr.stopCh:
+				cancel()
+			case <-trigCtx.Done():
+			}
+		}()
+
+		if a.performConnectivityCheck(trigCtx, pair, false) {
+			a.mu.Lock()
+			pair.State = PairStateSucceeded
+			pair.Valid = true
+			a.validPairs = append(a.validPairs, pair)
+			pairStr := pair.String()
+			a.mu.Unlock()
+			a.debugf("triggered check succeeded: %s", pairStr)
+			select {
+			case a.validPairCh <- pair:
+			default:
+			}
+		} else {
+			a.mu.Lock()
+			pair.State = PairStateFailed
+			a.mu.Unlock()
+		}
+	}()
+}
+
 // handleNomination processes a USE-CANDIDATE from the controlling agent.
 func (a *Agent) handleNomination(conn *net.UDPConn, remoteAddr *net.UDPAddr) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	rAddr, ok := canonicalAddr(remoteAddr.IP)
+	if !ok {
+		return
+	}
 
-	// Look for the matching pair in the valid list first.
+	a.mu.Lock()
+
 	for _, pair := range a.validPairs {
-		if pair.Local.Conn == conn &&
-			pair.Remote.Address.Equal(remoteAddr.IP) &&
-			pair.Remote.Port == remoteAddr.Port {
+		pAddr, pOK := canonicalAddr(pair.Remote.Address)
+		if pair.Local.Conn == conn && pOK && pAddr == rAddr && pair.Remote.Port == remoteAddr.Port {
 			pair.Nominated = true
 			a.selectedPair = pair
-			a.logf("nominated by controlling: %s", pair.String())
+			pairStr := pair.String()
+			a.mu.Unlock()
+			a.debugf("nominated by controlling: %s", pairStr)
 			select {
 			case a.nominationCh <- pair:
 			default:
@@ -894,26 +1104,34 @@ func (a *Agent) handleNomination(conn *net.UDPConn, remoteAddr *net.UDPAddr) {
 		}
 	}
 
-	// Triggered check scenario: pair not yet validated from our side.
-	// Create a valid pair from the candidate lists.
+	var localCand *Candidate
 	for _, lc := range a.localCandidates {
-		if lc.Conn != conn {
-			continue
+		if lc.Conn == conn {
+			localCand = lc
+			if lc.Type == CandidateHost {
+				break
+			}
 		}
+	}
+
+	if localCand != nil {
 		for _, rc := range a.remoteCandidates {
-			if rc.Address.Equal(remoteAddr.IP) && rc.Port == remoteAddr.Port {
+			rcAddr, rcOK := canonicalAddr(rc.Address)
+			if rcOK && rcAddr == rAddr && rc.Port == remoteAddr.Port {
 				pair := &CandidatePair{
-					Local:      lc,
+					Local:      localCand,
 					Remote:     rc,
 					State:      PairStateSucceeded,
 					Nominated:  true,
 					Valid:      true,
-					Foundation: lc.Foundation + "_" + rc.Foundation,
+					Foundation: localCand.Foundation + "_" + rc.Foundation,
 				}
 				pair.calculatePriority(false)
 				a.selectedPair = pair
 				a.validPairs = append(a.validPairs, pair)
-				a.logf("nominated (triggered): %s", pair.String())
+				pairStr := pair.String()
+				a.mu.Unlock()
+				a.debugf("nominated (triggered/prflx): %s", pairStr)
 				select {
 				case a.nominationCh <- pair:
 				default:
@@ -923,7 +1141,8 @@ func (a *Agent) handleNomination(conn *net.UDPConn, remoteAddr *net.UDPAddr) {
 		}
 	}
 
-	a.logf("nomination for unknown pair from %s", remoteAddr)
+	a.mu.Unlock()
+	a.debugf("nomination for unknown pair from %s", remoteAddr)
 }
 
 // ---------- Cleanup ----------

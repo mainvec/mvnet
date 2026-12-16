@@ -602,3 +602,266 @@ func TestMultiInterfaceSrflxNotTruncated(t *testing.T) {
 		t.Fatalf("expected all 6 remote srflx pairs to be preserved within MaxChecks=20, got %d", srflxCount)
 	}
 }
+
+// ---------- Issue #12: STUN Auth & prflx Learning ----------
+
+func TestSTUNIntegrityAndFingerprint(t *testing.T) {
+	msg := &stunMessage{
+		msgType: stunBindingRequest,
+		cookie:  stunMagicCookie,
+		transID: generateTransactionID(),
+		attributes: []stunAttribute{
+			{attrType: stunAttrUsername, length: 9, value: []byte("aaaa:bbbb")},
+			{attrType: stunAttrUseCandidate, length: 0},
+		},
+	}
+
+	signed := msg.marshalSigned("super-secret-ice-password")
+	parsed, err := parseSTUNMessage(signed)
+	if err != nil {
+		t.Fatalf("parseSTUNMessage: %v", err)
+	}
+
+	if !parsed.verifyIntegrity("super-secret-ice-password") {
+		t.Fatal("verifyIntegrity should succeed with matching password")
+	}
+	if parsed.verifyIntegrity("wrong-password") {
+		t.Fatal("verifyIntegrity should fail with wrong password")
+	}
+
+	// Tamper with a byte in the USERNAME value.
+	tampered := append([]byte(nil), signed...)
+	tampered[24] ^= 0x01
+	parsedTampered, err := parseSTUNMessage(tampered)
+	if err != nil {
+		t.Fatalf("parseSTUNMessage(tampered): %v", err)
+	}
+	if parsedTampered.verifyIntegrity("super-secret-ice-password") {
+		t.Fatal("verifyIntegrity should fail on tampered message")
+	}
+
+	// Unsigned message must fail verifyIntegrity.
+	unsigned := msg.marshal()
+	parsedUnsigned, err := parseSTUNMessage(unsigned)
+	if err != nil {
+		t.Fatalf("parseSTUNMessage(unsigned): %v", err)
+	}
+	if parsedUnsigned.verifyIntegrity("super-secret-ice-password") {
+		t.Fatal("verifyIntegrity should fail when MESSAGE-INTEGRITY is missing")
+	}
+}
+
+func TestRejectUnauthenticatedBindingRequest(t *testing.T) {
+	connB, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addrB := connB.LocalAddr().(*net.UDPAddr)
+
+	agentB := NewAgent(DefaultConfig(), RoleControlled)
+	defer agentB.Close()
+
+	candB := &Candidate{
+		Type: CandidateHost, Foundation: "host_b", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: addrB.Port, Conn: connB,
+	}
+	candB.calculatePriority()
+	agentB.localCandidates = []*Candidate{candB}
+	agentB.SetRemoteCredentials("peerUfrag", "peerPass")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	agentB.startReaders(ctx)
+	defer agentB.stopReaders()
+
+	attacker, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attacker.Close()
+
+	ufragB, pwdB := agentB.GetLocalCredentials()
+
+	unsignedReq := &stunMessage{
+		msgType: stunBindingRequest,
+		cookie:  stunMagicCookie,
+		transID: generateTransactionID(),
+		attributes: []stunAttribute{
+			{attrType: stunAttrUsername, length: uint16(len(ufragB + ":peerUfrag")), value: []byte(ufragB + ":peerUfrag")},
+			{attrType: stunAttrUseCandidate, length: 0},
+		},
+	}
+	_, _ = attacker.WriteToUDP(unsignedReq.marshal(), addrB)
+	_, _ = attacker.WriteToUDP(unsignedReq.marshalSigned("wrong-password"), addrB)
+
+	badUserReq := &stunMessage{
+		msgType: stunBindingRequest,
+		cookie:  stunMagicCookie,
+		transID: generateTransactionID(),
+		attributes: []stunAttribute{
+			{attrType: stunAttrUsername, length: 11, value: []byte("wrong:ufrag")},
+			{attrType: stunAttrUseCandidate, length: 0},
+		},
+	}
+	_, _ = attacker.WriteToUDP(badUserReq.marshalSigned(pwdB), addrB)
+
+	buf := make([]byte, 1500)
+	_ = attacker.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+	if n, _, err := attacker.ReadFromUDP(buf); err == nil {
+		t.Fatalf("expected no response to unauthenticated STUN probes, got %d bytes", n)
+	}
+
+	if agentB.SelectedPair() != nil {
+		t.Fatalf("unauthenticated probe must not nominate a pair: %v", agentB.SelectedPair())
+	}
+	agentB.mu.RLock()
+	numRemotes := len(agentB.remoteCandidates)
+	agentB.mu.RUnlock()
+	if numRemotes != 0 {
+		t.Fatalf("unauthenticated probe must not learn prflx candidates, got %d", numRemotes)
+	}
+}
+
+func TestSymmetricToEasyPrflxNomination(t *testing.T) {
+	connA, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connB, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		connA.Close()
+		t.Fatal(err)
+	}
+	proxyOut, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		connA.Close()
+		connB.Close()
+		t.Fatal(err)
+	}
+	defer proxyOut.Close()
+
+	addrA := connA.LocalAddr().(*net.UDPAddr)
+	addrB := connB.LocalAddr().(*net.UDPAddr)
+	proxyOutAddr := proxyOut.LocalAddr().(*net.UDPAddr)
+
+	proxyIn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		connA.Close()
+		connB.Close()
+		t.Fatal(err)
+	}
+	defer proxyIn.Close()
+	proxyInAddr := proxyIn.LocalAddr().(*net.UDPAddr)
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, _, err := proxyIn.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = proxyOut.WriteToUDP(buf[:n], addrB)
+		}
+	}()
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, _, err := proxyOut.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			_, _ = proxyIn.WriteToUDP(buf[:n], addrA)
+		}
+	}()
+
+	cfg := DefaultConfig()
+	cfg.STUNServers = nil
+	cfg.CheckTimeout = 2 * time.Second
+	cfg.NominationTimeout = 3 * time.Second
+
+	agentA := NewAgent(cfg, RoleControlling)
+	defer agentA.Close()
+	agentB := NewAgent(cfg, RoleControlled)
+	defer agentB.Close()
+
+	candA := &Candidate{
+		Type: CandidateHost, Foundation: "host_a", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: addrA.Port, Conn: connA,
+	}
+	candA.calculatePriority()
+	agentA.localCandidates = []*Candidate{candA}
+
+	candB := &Candidate{
+		Type: CandidateHost, Foundation: "host_b", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: addrB.Port, Conn: connB,
+	}
+	candB.calculatePriority()
+	agentB.localCandidates = []*Candidate{candB}
+
+	ufragA, pwdA := agentA.GetLocalCredentials()
+	ufragB, pwdB := agentB.GetLocalCredentials()
+	agentA.SetRemoteCredentials(ufragB, pwdB)
+	agentB.SetRemoteCredentials(ufragA, pwdA)
+
+	remoteBForA := Candidate{
+		Type: CandidateServerReflexive, Foundation: "srflx_b", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: proxyInAddr.Port,
+	}
+	remoteBForA.calculatePriority()
+	agentA.AddRemoteCandidates([]Candidate{remoteBForA})
+
+	staleRemoteA := Candidate{
+		Type: CandidateServerReflexive, Foundation: "srflx_a_stale", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: 1,
+	}
+	staleRemoteA.calculatePriority()
+	agentB.AddRemoteCandidates([]Candidate{staleRemoteA})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	type res struct {
+		pair *CandidatePair
+		err  error
+	}
+	chA := make(chan res, 1)
+	chB := make(chan res, 1)
+
+	go func() {
+		p, err := agentA.RunChecks(ctx)
+		chA <- res{p, err}
+	}()
+	go func() {
+		p, err := agentB.RunChecks(ctx)
+		chB <- res{p, err}
+	}()
+
+	resA := <-chA
+	resB := <-chB
+	if resA.err != nil {
+		t.Fatalf("agent A RunChecks: %v", resA.err)
+	}
+	if resB.err != nil {
+		t.Fatalf("agent B RunChecks: %v", resB.err)
+	}
+	if resB.pair.Remote.Type != CandidatePeerReflexive {
+		t.Errorf("agent B remote type = %s, want prflx", resB.pair.Remote.Type)
+	}
+	if resB.pair.Remote.Port != proxyOutAddr.Port {
+		t.Errorf("agent B remote port = %d, want proxyOut port %d", resB.pair.Remote.Port, proxyOutAddr.Port)
+	}
+
+	payload := []byte("prflx-data-ok")
+	if _, err := resB.pair.Local.Conn.WriteToUDP(payload, resB.pair.Remote.addr()); err != nil {
+		t.Fatalf("B send: %v", err)
+	}
+	buf := make([]byte, 1500)
+	_ = resA.pair.Local.Conn.SetReadDeadline(time.Now().Add(time.Second))
+	n, _, err := resA.pair.Local.Conn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("A recv: %v", err)
+	}
+	if string(buf[:n]) != string(payload) {
+		t.Errorf("got %q want %q", buf[:n], payload)
+	}
+}

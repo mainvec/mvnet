@@ -15,7 +15,7 @@ type CandidateType int
 const (
 	CandidateHost            CandidateType = iota
 	CandidateServerReflexive               // srflx
-	CandidatePeerReflexive                 // prflx (not yet implemented)
+	CandidatePeerReflexive                 // prflx
 	CandidateRelay                         // relay (not yet implemented)
 )
 
