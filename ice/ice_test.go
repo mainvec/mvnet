@@ -3,6 +3,7 @@ package ice
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -476,5 +477,128 @@ func TestNominationNoRace(t *testing.T) {
 	}
 	if !got.Nominated {
 		t.Error("pair should be nominated")
+	}
+}
+
+// ---------- Issue #10: Pair Pruning & MaxChecks ----------
+
+func TestPruneDuplicateLocalBasePairs(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	port := conn.LocalAddr().(*net.UDPAddr).Port
+
+	hostCand := &Candidate{
+		Type: CandidateHost, Foundation: "host_1", Component: 1,
+		Address: net.ParseIP("192.168.1.10"), Port: port, Conn: conn,
+	}
+	hostCand.calculatePriority()
+
+	srflxCand := &Candidate{
+		Type: CandidateServerReflexive, Foundation: "srflx_1", Component: 1,
+		Address: net.ParseIP("203.0.113.10"), Port: 50000,
+		RelatedIP: hostCand.Address, RelatedPort: port, Conn: conn, // shares host socket
+	}
+	srflxCand.calculatePriority()
+
+	remoteHost := Candidate{
+		Type: CandidateHost, Foundation: "rhost_1", Component: 1,
+		Address: net.ParseIP("192.168.2.20"), Port: 40001,
+	}
+	remoteHost.calculatePriority()
+
+	remoteSrflx := Candidate{
+		Type: CandidateServerReflexive, Foundation: "rsrflx_1", Component: 1,
+		Address: net.ParseIP("198.51.100.20"), Port: 50001,
+	}
+	remoteSrflx.calculatePriority()
+
+	agent := NewAgent(DefaultConfig(), RoleControlling)
+	agent.localCandidates = []*Candidate{hostCand, srflxCand}
+	agent.AddRemoteCandidates([]Candidate{remoteHost, remoteSrflx})
+
+	agent.formCandidatePairs()
+
+	// 2 local (sharing 1 socket) × 2 remote = 4 raw pairs, pruned to 2 unique (conn, remoteIP, remotePort).
+	if len(agent.checklist) != 2 {
+		t.Fatalf("expected 2 pruned pairs, got %d", len(agent.checklist))
+	}
+	for _, p := range agent.checklist {
+		if p.Local.Type != CandidateHost {
+			t.Errorf("expected base host local candidate after pruning, got %s", p.Local.Type)
+		}
+	}
+}
+
+func TestMultiInterfaceSrflxNotTruncated(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxChecks = 20 // Tight cap where 6×6=36 host-host pairs would starve srflx without reservation.
+
+	agent := NewAgent(cfg, RoleControlling)
+	defer agent.Close()
+
+	// 6 local host interfaces + 1 local srflx sharing socket 0.
+	for i := 0; i < 6; i++ {
+		conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := conn.LocalAddr().(*net.UDPAddr).Port
+		hc := &Candidate{
+			Type: CandidateHost, Foundation: fmt.Sprintf("host_%d", i), Component: 1,
+			Address: net.IPv4(10, 0, byte(i), 10), Port: port, Conn: conn,
+		}
+		hc.calculatePriority()
+		agent.localCandidates = append(agent.localCandidates, hc)
+	}
+	localSrflx := &Candidate{
+		Type: CandidateServerReflexive, Foundation: "srflx_local", Component: 1,
+		Address: net.ParseIP("203.0.113.1"), Port: 55000,
+		RelatedIP: agent.localCandidates[0].Address, RelatedPort: agent.localCandidates[0].Port,
+		Conn: agent.localCandidates[0].Conn,
+	}
+	localSrflx.calculatePriority()
+	agent.localCandidates = append(agent.localCandidates, localSrflx)
+
+	// 6 remote host interfaces + 1 remote srflx.
+	var remotes []Candidate
+	for i := 0; i < 6; i++ {
+		rc := Candidate{
+			Type: CandidateHost, Foundation: fmt.Sprintf("rhost_%d", i), Component: 1,
+			Address: net.IPv4(172, 16, byte(i), 20), Port: 41000 + i,
+		}
+		rc.calculatePriority()
+		remotes = append(remotes, rc)
+	}
+	remoteSrflx := Candidate{
+		Type: CandidateServerReflexive, Foundation: "rsrflx_1", Component: 1,
+		Address: net.ParseIP("198.51.100.50"), Port: 55001,
+	}
+	remoteSrflx.calculatePriority()
+	remotes = append(remotes, remoteSrflx)
+
+	agent.AddRemoteCandidates(remotes)
+	agent.formCandidatePairs()
+
+	// After pruning local srflx duplicate: 6 sockets × 7 remotes = 42 unique pairs.
+	if len(agent.checklist) != 42 {
+		t.Fatalf("checklist len = %d, want 42", len(agent.checklist))
+	}
+
+	selected := selectCheckPairs(agent.checklist, cfg.MaxChecks)
+	if len(selected) != cfg.MaxChecks {
+		t.Fatalf("selected len = %d, want %d", len(selected), cfg.MaxChecks)
+	}
+
+	srflxCount := 0
+	for _, p := range selected {
+		if p.Remote.Type == CandidateServerReflexive {
+			srflxCount++
+		}
+	}
+	if srflxCount != 6 {
+		t.Fatalf("expected all 6 remote srflx pairs to be preserved within MaxChecks=20, got %d", srflxCount)
 	}
 }

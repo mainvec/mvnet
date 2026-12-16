@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"sort"
 	"sync"
 	"time"
@@ -23,13 +24,17 @@ type Config struct {
 	ExcludeSubnets    []*net.IPNet  // Subnets to exclude from host candidates (e.g., TUN/overlay).
 }
 
+const (
+	defaultMaxChecks = 64
+)
+
 // DefaultConfig returns a Config with sensible defaults.
 func DefaultConfig() Config {
 	return Config{
 		STUNServers:       stun.PUBLIC_STUN_SERVERS,
 		CheckTimeout:      1500 * time.Millisecond,
 		NominationTimeout: 10 * time.Second,
-		MaxChecks:         20,
+		MaxChecks:         defaultMaxChecks,
 	}
 }
 
@@ -66,6 +71,7 @@ type Agent struct {
 	readersWg    sync.WaitGroup
 	nominationCh chan *CandidatePair
 	mu           sync.RWMutex
+	logMu        sync.RWMutex
 	logf         func(format string, args ...any)
 }
 
@@ -88,7 +94,18 @@ func NewAgent(config Config, role AgentRole) *Agent {
 
 // SetLogger sets the logging function. Signature matches log.Printf.
 func (a *Agent) SetLogger(f func(format string, args ...any)) {
+	a.logMu.Lock()
 	a.logf = f
+	a.logMu.Unlock()
+}
+
+func (a *Agent) debugf(format string, args ...any) {
+	a.logMu.RLock()
+	fn := a.logf
+	a.logMu.RUnlock()
+	if fn != nil {
+		fn(format, args...)
+	}
 }
 
 // GetLocalCredentials returns the local ICE ufrag and password for signaling.
@@ -380,15 +397,19 @@ func (a *Agent) RunChecks(ctx context.Context) (*CandidatePair, error) {
 	a.startReaders(ctx)
 	defer a.stopReaders()
 
-	pairs := a.checklist
-	if len(pairs) > a.config.MaxChecks {
-		pairs = pairs[:a.config.MaxChecks]
+	maxChecks := a.config.MaxChecks
+	if maxChecks <= 0 {
+		maxChecks = defaultMaxChecks
 	}
+	pairs := selectCheckPairs(a.checklist, maxChecks)
 
-	a.logf("checking %d candidate pairs in parallel (role=%s)", len(pairs), a.role)
+	a.debugf("checking %d candidate pairs in parallel (role=%s)", len(pairs), a.role)
 
 	// Launch all checks with 20ms pacing.
 	checkCtx, checkCancel := context.WithCancel(ctx)
+	var checkWg sync.WaitGroup
+	// LIFO defer order: cancel checks -> wait for check goroutines -> stopReaders.
+	defer checkWg.Wait()
 	defer checkCancel()
 
 	type checkResult struct {
@@ -399,12 +420,18 @@ func (a *Agent) RunChecks(ctx context.Context) (*CandidatePair, error) {
 
 	for i, pair := range pairs {
 		delay := time.Duration(i) * 20 * time.Millisecond
+		checkWg.Add(1)
 		go func(p *CandidatePair, d time.Duration) {
-			select {
-			case <-time.After(d):
-			case <-checkCtx.Done():
-				resultCh <- checkResult{p, false}
-				return
+			defer checkWg.Done()
+			if d > 0 {
+				t := time.NewTimer(d)
+				select {
+				case <-t.C:
+				case <-checkCtx.Done():
+					t.Stop()
+					resultCh <- checkResult{p, false}
+					return
+				}
 			}
 			success := a.performConnectivityCheck(checkCtx, p, false)
 			resultCh <- checkResult{p, success}
@@ -457,16 +484,105 @@ func (a *Agent) RunChecks(ctx context.Context) (*CandidatePair, error) {
 	return a.waitForNomination(ctx)
 }
 
+type pairKey struct {
+	conn       *net.UDPConn
+	remoteIP   netip.Addr
+	remotePort int
+}
+
+func canonicalAddr(ip net.IP) (netip.Addr, bool) {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func isHostHostPair(p *CandidatePair) bool {
+	return p.Local.Type == CandidateHost && p.Remote.Type == CandidateHost
+}
+
+// selectCheckPairs enforces maxChecks without allowing unreachable host-host
+// pairs on multi-interface hosts to starve srflx/non-host pairs, and interleaves
+// non-host pairs early into the check schedule.
+func selectCheckPairs(checklist []*CandidatePair, maxChecks int) []*CandidatePair {
+	if maxChecks <= 0 || len(checklist) == 0 {
+		return nil
+	}
+
+	var hostHost, nonHost []*CandidatePair
+	for _, p := range checklist {
+		if isHostHostPair(p) {
+			hostHost = append(hostHost, p)
+		} else {
+			nonHost = append(nonHost, p)
+		}
+	}
+
+	if len(hostHost)+len(nonHost) > maxChecks {
+		// Reserve up to half of maxChecks (or all needed slots if fewer) for non-host pairs.
+		nonHostLimit := len(nonHost)
+		if nonHostLimit > maxChecks/2 && len(hostHost) > 0 {
+			half := maxChecks / 2
+			if half == 0 {
+				half = 1
+			}
+			if len(hostHost) < maxChecks-half {
+				nonHostLimit = maxChecks - len(hostHost)
+			} else {
+				nonHostLimit = half
+			}
+		}
+		if nonHostLimit > maxChecks {
+			nonHostLimit = maxChecks
+		}
+		hostHostLimit := maxChecks - nonHostLimit
+		if hostHostLimit > len(hostHost) {
+			hostHostLimit = len(hostHost)
+		}
+		hostHost = hostHost[:hostHostLimit]
+		nonHost = nonHost[:nonHostLimit]
+	}
+
+	// Interleave host-host and non-host pairs so WAN checks start promptly
+	// alongside LAN checks while keeping highest-priority host-host first.
+	selected := make([]*CandidatePair, 0, len(hostHost)+len(nonHost))
+	hi, ni := 0, 0
+	for hi < len(hostHost) || ni < len(nonHost) {
+		if hi < len(hostHost) {
+			selected = append(selected, hostHost[hi])
+			hi++
+		}
+		if ni < len(nonHost) {
+			selected = append(selected, nonHost[ni])
+			ni++
+		}
+	}
+	return selected
+}
+
 func (a *Agent) formCandidatePairs() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	a.checklist = nil
+	var raw []*CandidatePair
 	for _, local := range a.localCandidates {
 		if local.Conn == nil {
 			continue
 		}
+		localAddr, ok := canonicalAddr(local.Address)
+		if !ok {
+			continue
+		}
 		for _, remote := range a.remoteCandidates {
+			remoteAddr, ok := canonicalAddr(remote.Address)
+			if !ok {
+				continue
+			}
+			// Never pair mismatched address families (IPv4 vs IPv6).
+			if localAddr.Is4() != remoteAddr.Is4() {
+				continue
+			}
 			pair := &CandidatePair{
 				Local:      local,
 				Remote:     remote,
@@ -474,15 +590,36 @@ func (a *Agent) formCandidatePairs() {
 				Foundation: local.Foundation + "_" + remote.Foundation,
 			}
 			pair.calculatePriority(a.role == RoleControlling)
-			a.checklist = append(a.checklist, pair)
+			raw = append(raw, pair)
 		}
 	}
 
-	sort.Slice(a.checklist, func(i, j int) bool {
-		return a.checklist[i].Priority > a.checklist[j].Priority
+	sort.SliceStable(raw, func(i, j int) bool {
+		if raw[i].Priority != raw[j].Priority {
+			return raw[i].Priority > raw[j].Priority
+		}
+		// Prefer base host candidate on priority ties.
+		return raw[i].Local.Type == CandidateHost && raw[j].Local.Type != CandidateHost
 	})
 
-	a.logf("formed %d candidate pairs", len(a.checklist))
+	// Prune duplicate (local.Conn, remoteIP, remotePort) pairs per RFC 8445 §5.7.3.
+	seen := make(map[pairKey]bool, len(raw))
+	a.checklist = make([]*CandidatePair, 0, len(raw))
+	for _, pair := range raw {
+		remoteAddr, _ := canonicalAddr(pair.Remote.Address)
+		key := pairKey{
+			conn:       pair.Local.Conn,
+			remoteIP:   remoteAddr,
+			remotePort: pair.Remote.Port,
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		a.checklist = append(a.checklist, pair)
+	}
+
+	a.debugf("formed %d candidate pairs (pruned %d duplicates)", len(a.checklist), len(raw)-len(a.checklist))
 }
 
 func (a *Agent) performConnectivityCheck(ctx context.Context, pair *CandidatePair, useCandidate bool) bool {
