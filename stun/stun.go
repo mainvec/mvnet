@@ -200,8 +200,19 @@ func parseAttributes(data []byte, transactionID []byte) (STUNQueryResult, error)
 }
 
 // ResolveUDPAddrContext resolves serverAddr using the given IP lookup network
-// ("ip", "ip4", or "ip6") while respecting ctx cancellation.
+// ("ip", "ip4", or "ip6") while respecting ctx cancellation. When ipNetwork is
+// "ip" (or empty), IPv4 addresses are preferred over IPv6 if both are returned.
 func ResolveUDPAddrContext(ctx context.Context, ipNetwork, serverAddr string) (*net.UDPAddr, error) {
+	addrs, err := resolveUDPAddrsContext(ctx, ipNetwork, serverAddr)
+	if err != nil {
+		return nil, err
+	}
+	return addrs[0], nil
+}
+
+// resolveUDPAddrsContext resolves serverAddr and returns candidate UDP addresses
+// ordered with IPv4 before IPv6 when ipNetwork is "ip" (at most one per family).
+func resolveUDPAddrsContext(ctx context.Context, ipNetwork, serverAddr string) ([]*net.UDPAddr, error) {
 	if serverAddr == "" {
 		return nil, fmt.Errorf("empty server address")
 	}
@@ -221,7 +232,7 @@ func ResolveUDPAddrContext(ctx context.Context, ipNetwork, serverAddr string) (*
 		if ipNetwork == "ip6" && ip.To4() != nil {
 			return nil, fmt.Errorf("address %s is not IPv6", host)
 		}
-		return &net.UDPAddr{IP: ip, Port: port}, nil
+		return []*net.UDPAddr{{IP: ip, Port: port}}, nil
 	}
 
 	if ipNetwork == "" {
@@ -234,7 +245,31 @@ func ResolveUDPAddrContext(ctx context.Context, ipNetwork, serverAddr string) (*
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("no addresses found for %s", host)
 	}
-	return &net.UDPAddr{IP: ips[0], Port: port}, nil
+
+	var v4Addr, v6Addr *net.UDPAddr
+	for _, ip := range ips {
+		if ip4 := ip.To4(); ip4 != nil {
+			if v4Addr == nil {
+				v4Addr = &net.UDPAddr{IP: ip4, Port: port}
+			}
+		} else if ip16 := ip.To16(); ip16 != nil {
+			if v6Addr == nil {
+				v6Addr = &net.UDPAddr{IP: ip16, Port: port}
+			}
+		}
+	}
+
+	var out []*net.UDPAddr
+	if v4Addr != nil {
+		out = append(out, v4Addr)
+	}
+	if v6Addr != nil {
+		out = append(out, v6Addr)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no usable addresses found for %s", host)
+	}
+	return out, nil
 }
 
 func ipNetworkForConn(conn *net.UDPConn) string {
@@ -261,7 +296,9 @@ func QuerySTUNServer(serverAddr string) (STUNQueryResult, error) {
 }
 
 // QuerySTUNServerContext queries a STUN server using a temporary UDP socket,
-// respecting ctx cancellation and deadline.
+// respecting ctx cancellation and deadline. If DNS returns both IPv4 and IPv6
+// addresses, it prefers IPv4 and falls back to the alternate address family if
+// opening or sending on the first family fails.
 func QuerySTUNServerContext(ctx context.Context, serverAddr string) (STUNQueryResult, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
@@ -269,25 +306,42 @@ func QuerySTUNServerContext(ctx context.Context, serverAddr string) (STUNQueryRe
 		defer cancel()
 	}
 
-	addr, err := ResolveUDPAddrContext(ctx, "ip", serverAddr)
+	addrs, err := resolveUDPAddrsContext(ctx, "ip", serverAddr)
 	if err != nil {
 		return ZERO_STUNQueryResult, fmt.Errorf("failed to resolve %s: %w", serverAddr, err)
 	}
 
-	network := "udp4"
-	localIP := net.IPv4zero
-	if addr.IP.To4() == nil {
-		network = "udp6"
-		localIP = net.IPv6zero
-	}
+	return querySTUNAddrs(ctx, addrs)
+}
 
-	conn, err := net.ListenUDP(network, &net.UDPAddr{IP: localIP, Port: 0})
-	if err != nil {
-		return ZERO_STUNQueryResult, fmt.Errorf("failed to create UDP connection: %w", err)
-	}
-	defer conn.Close()
+func querySTUNAddrs(ctx context.Context, addrs []*net.UDPAddr) (STUNQueryResult, error) {
+	var lastErr error
+	for _, addr := range addrs {
+		if ctx.Err() != nil {
+			return ZERO_STUNQueryResult, ctx.Err()
+		}
 
-	return querySTUNAddrWithConn(ctx, conn, addr)
+		network := "udp4"
+		localIP := net.IPv4zero
+		if addr.IP.To4() == nil {
+			network = "udp6"
+			localIP = net.IPv6zero
+		}
+
+		conn, err := net.ListenUDP(network, &net.UDPAddr{IP: localIP, Port: 0})
+		if err != nil {
+			lastErr = fmt.Errorf("failed to create UDP connection: %w", err)
+			continue
+		}
+
+		res, err := querySTUNAddrWithConn(ctx, conn, addr)
+		_ = conn.Close()
+		if err == nil {
+			return res, nil
+		}
+		lastErr = err
+	}
+	return ZERO_STUNQueryResult, lastErr
 }
 
 func QuerySTUNServerWithConn(conn *net.UDPConn, serverAddr string) (STUNQueryResult, error) {

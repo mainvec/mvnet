@@ -404,8 +404,17 @@ func (a *Agent) gatherServerReflexiveCandidates(ctx context.Context) {
 	gatherCtx, gatherCancel := context.WithTimeout(ctx, gatherTimeout)
 	defer gatherCancel()
 
+	// Use separate per-family contexts and grace timers so a fast response on
+	// one family (e.g., global IPv6) cannot prematurely cancel the other family
+	// (e.g., IPv4 staggered/retransmitted STUN probes).
+	v4Ctx, v4Cancel := context.WithCancel(gatherCtx)
+	defer v4Cancel()
+	v6Ctx, v6Cancel := context.WithCancel(gatherCtx)
+	defer v6Cancel()
+
 	type srflxResult struct {
 		host   *Candidate
+		isV4   bool
 		result stun.STUNQueryResult
 		server string
 	}
@@ -413,14 +422,19 @@ func (a *Agent) gatherServerReflexiveCandidates(ctx context.Context) {
 	var wg sync.WaitGroup
 
 	for _, hc := range hosts {
+		isV4 := hc.Address != nil && hc.Address.To4() != nil
+		familyCtx := v6Ctx
+		if isV4 {
+			familyCtx = v4Ctx
+		}
 		wg.Add(1)
-		go func(hc *Candidate) {
+		go func(hc *Candidate, fCtx context.Context, v4 bool) {
 			defer wg.Done()
-			res, server, ok := a.querySTUNForHost(gatherCtx, hc, servers)
+			res, server, ok := a.querySTUNForHost(fCtx, hc, servers)
 			if ok {
-				resultCh <- srflxResult{host: hc, result: res, server: server}
+				resultCh <- srflxResult{host: hc, isV4: v4, result: res, server: server}
 			}
-		}(hc)
+		}(hc, familyCtx, isV4)
 	}
 
 	go func() {
@@ -428,18 +442,27 @@ func (a *Agent) gatherServerReflexiveCandidates(ctx context.Context) {
 		close(resultCh)
 	}()
 
-	var graceTimer *time.Timer
+	var v4GraceTimer, v6GraceTimer *time.Timer
 	defer func() {
-		if graceTimer != nil {
-			graceTimer.Stop()
+		if v4GraceTimer != nil {
+			v4GraceTimer.Stop()
+		}
+		if v6GraceTimer != nil {
+			v6GraceTimer.Stop()
 		}
 	}()
 
 	for r := range resultCh {
-		// Once the first srflx arrives, cap remaining slow/unreachable interfaces
-		// to STUNGracePeriod so dead Docker/VM interfaces don't stall gathering.
-		if graceTimer == nil {
-			graceTimer = time.AfterFunc(gracePeriod, gatherCancel)
+		// Once the first STUN response arrives for an address family, cap
+		// remaining slow/unreachable interfaces of that same family to STUNGracePeriod.
+		if r.isV4 {
+			if v4GraceTimer == nil {
+				v4GraceTimer = time.AfterFunc(gracePeriod, v4Cancel)
+			}
+		} else {
+			if v6GraceTimer == nil {
+				v6GraceTimer = time.AfterFunc(gracePeriod, v6Cancel)
+			}
 		}
 
 		// Skip redundant srflx candidate when mapped address equals host address (Open NAT / global IPv6).
@@ -588,7 +611,11 @@ func (a *Agent) querySTUNForHost(ctx context.Context, hc *Candidate, servers []s
 // StartListening starts socket readers on all currently gathered local candidate
 // sockets. Call this before sending an ICE offer/answer over signaling so the
 // agent can immediately respond to incoming STUN probes without a startup race.
-// It is idempotent and readers are automatically cleaned up by RunChecks or Close.
+//
+// Note: ctx must remain alive through the subsequent RunChecks call because
+// RunChecks reuses already-live readers started here; cancelling ctx early will
+// stop those readers mid-check. StartListening is idempotent, and readers are
+// automatically cleaned up by RunChecks or Close.
 func (a *Agent) StartListening(ctx context.Context) {
 	a.startReaders(ctx)
 }
@@ -1232,26 +1259,27 @@ func (a *Agent) handleBindingRequest(ctx context.Context, conn *net.UDPConn, req
 	role := a.role
 	a.mu.RUnlock()
 
-	if !allowUnauth {
-		username, hasUser := req.getUsername()
-		if !hasUser {
-			a.debugf("rejected STUN binding request from %s: missing USERNAME", remoteAddr)
+	// Always validate USERNAME (sent by both current and v0.4.1 peers).
+	username, hasUser := req.getUsername()
+	if !hasUser {
+		a.debugf("rejected STUN binding request from %s: missing USERNAME", remoteAddr)
+		return
+	}
+	if remoteUfrag != "" {
+		expected := localUfrag + ":" + remoteUfrag
+		if username != expected {
+			a.debugf("rejected STUN binding request from %s: invalid USERNAME %q", remoteAddr, username)
 			return
 		}
-		if remoteUfrag != "" {
-			expected := localUfrag + ":" + remoteUfrag
-			if username != expected {
-				a.debugf("rejected STUN binding request from %s: invalid USERNAME %q", remoteAddr, username)
-				return
-			}
-		} else if !strings.HasPrefix(username, localUfrag+":") {
-			a.debugf("rejected STUN binding request from %s: unexpected USERNAME prefix %q", remoteAddr, username)
-			return
-		}
-		if !req.verifyIntegrity(localPwd) {
-			a.debugf("rejected STUN binding request from %s: invalid MESSAGE-INTEGRITY", remoteAddr)
-			return
-		}
+	} else if !strings.HasPrefix(username, localUfrag+":") {
+		a.debugf("rejected STUN binding request from %s: unexpected USERNAME prefix %q", remoteAddr, username)
+		return
+	}
+
+	integrityOK := req.verifyIntegrity(localPwd)
+	if !allowUnauth && !integrityOK {
+		a.debugf("rejected STUN binding request from %s: invalid MESSAGE-INTEGRITY", remoteAddr)
+		return
 	}
 
 	// Build response with XOR-MAPPED-ADDRESS and sign with our local password.
@@ -1274,9 +1302,9 @@ func (a *Agent) handleBindingRequest(ctx context.Context, conn *net.UDPConn, req
 		return
 	}
 
-	// Learn peer-reflexive (prflx) candidate if this authenticated request came
-	// from an endpoint not present in signaled remote candidates.
-	remoteCand := a.learnOrFindRemoteCandidate(remoteAddr, req)
+	// Look up remoteAddr in signaled remote candidates; only learn a new
+	// peer-reflexive (prflx) candidate when MESSAGE-INTEGRITY actually verified.
+	remoteCand := a.learnOrFindRemoteCandidate(remoteAddr, req, integrityOK)
 
 	// Schedule a triggered connectivity check back to remoteAddr (RFC 8445 §7.3.1.4).
 	if remoteCand != nil && remotePwd != "" {
@@ -1284,14 +1312,14 @@ func (a *Agent) handleBindingRequest(ctx context.Context, conn *net.UDPConn, req
 	}
 
 	// Handle USE-CANDIDATE (nomination from controlling agent).
-	if req.hasAttribute(stunAttrUseCandidate) && role == RoleControlled {
+	if remoteCand != nil && req.hasAttribute(stunAttrUseCandidate) && role == RoleControlled {
 		a.handleNomination(conn, remoteAddr)
 	}
 }
 
-// learnOrFindRemoteCandidate looks up remoteAddr in remoteCandidates; if absent,
-// it creates and records a CandidatePeerReflexive remote candidate.
-func (a *Agent) learnOrFindRemoteCandidate(remoteAddr *net.UDPAddr, req *stunMessage) *Candidate {
+// learnOrFindRemoteCandidate looks up remoteAddr in remoteCandidates; if absent
+// and allowLearn is true, it creates and records a CandidatePeerReflexive remote candidate.
+func (a *Agent) learnOrFindRemoteCandidate(remoteAddr *net.UDPAddr, req *stunMessage, allowLearn bool) *Candidate {
 	rAddr, ok := canonicalAddr(remoteAddr.IP)
 	if !ok {
 		return nil
@@ -1305,6 +1333,11 @@ func (a *Agent) learnOrFindRemoteCandidate(remoteAddr *net.UDPAddr, req *stunMes
 		if rcOK && rcAddr == rAddr && rc.Port == remoteAddr.Port {
 			return rc
 		}
+	}
+
+	if !allowLearn {
+		a.debugf("ignoring unauthenticated unknown endpoint %s (prflx learning requires MESSAGE-INTEGRITY)", remoteAddr)
+		return nil
 	}
 
 	ipCopy := make(net.IP, len(remoteAddr.IP))
@@ -1323,9 +1356,7 @@ func (a *Agent) learnOrFindRemoteCandidate(remoteAddr *net.UDPAddr, req *stunMes
 	}
 
 	a.remoteCandidates = append(a.remoteCandidates, prflx)
-	a.mu.Unlock()
 	a.debugf("learned peer-reflexive candidate: %s", prflx.String())
-	a.mu.Lock()
 	return prflx
 }
 

@@ -131,10 +131,10 @@ func (c *Candidate) addr() *net.UDPAddr {
 	return &net.UDPAddr{IP: c.Address, Port: c.Port}
 }
 
-// calculatePriority computes RFC 5245 priority for this candidate.
-func (c *Candidate) calculatePriority() {
+// candidatePriority computes RFC 5245/8445 priority for a candidate type and component.
+func candidatePriority(ct CandidateType, component int) uint32 {
 	var typePref uint32
-	switch c.Type {
+	switch ct {
 	case CandidateHost:
 		typePref = 126
 	case CandidateServerReflexive:
@@ -144,9 +144,17 @@ func (c *Candidate) calculatePriority() {
 	case CandidateRelay:
 		typePref = 0
 	}
+	if component <= 0 {
+		component = 1
+	}
 	localPref := uint32(65535)
-	componentID := uint32(c.Component)
-	c.Priority = (1<<24)*typePref + (1<<8)*localPref + (256 - componentID)
+	componentID := uint32(component)
+	return (1<<24)*typePref + (1<<8)*localPref + (256 - componentID)
+}
+
+// calculatePriority computes RFC 5245 priority for this candidate.
+func (c *Candidate) calculatePriority() {
+	c.Priority = candidatePriority(c.Type, c.Component)
 }
 
 // candidateJSON is the JSON representation used for signaling exchange.

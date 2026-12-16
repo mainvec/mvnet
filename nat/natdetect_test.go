@@ -262,3 +262,39 @@ func TestDetectNATType_NoStdoutOutput(t *testing.T) {
 		t.Errorf("DetectNATType wrote unexpected stdout output: %q", buf.String())
 	}
 }
+
+func TestDetectNATType_DeadServerDoesNotStall(t *testing.T) {
+	fixed := func(_ *net.UDPAddr, tid [12]byte) ([]byte, time.Duration) {
+		return buildXorMappedResponse(tid, net.ParseIP("203.0.113.10"), 46000), 0
+	}
+	drop := func(_ *net.UDPAddr, _ [12]byte) ([]byte, time.Duration) {
+		return nil, 0
+	}
+
+	s1 := startMockSTUN(t, fixed)
+	s2 := startMockSTUN(t, fixed)
+	dead := startMockSTUN(t, drop)
+
+	det, err := NewNATDetector(nil, []string{s1, s2, dead})
+	if err != nil {
+		t.Fatalf("NewNATDetector: %v", err)
+	}
+	defer det.Close()
+
+	// Default timeout is 5s; grace timer after >=2 responses must finish well under 1.5s.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	natType, _, err := det.DetectNATType(ctx)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("DetectNATType: %v", err)
+	}
+	if natType != NATTypeEasyNAT {
+		t.Fatalf("got %s, want %s", natType, NATTypeEasyNAT)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Errorf("DetectNATType stalled for %v on 1 dead STUN server (expected < 1.5s)", elapsed)
+	}
+}

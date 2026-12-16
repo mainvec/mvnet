@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mainvec/mvnet/stun"
@@ -129,6 +130,12 @@ func (n *NATDetector) DetectNATType(ctx context.Context) (NATType, []STUNResult,
 	return natType, results, nil
 }
 
+const (
+	// batchGracePeriod caps how long queryMultipleSTUNServers waits for slow or
+	// unreachable STUN servers once at least two servers have already responded.
+	batchGracePeriod = 500 * time.Millisecond
+)
+
 // queryMultipleSTUNServers queries all configured STUN servers concurrently over
 // n.udpConn using a single reader goroutine that demultiplexes responses by STUN
 // Transaction ID.
@@ -151,10 +158,20 @@ func (n *NATDetector) queryMultipleSTUNServers(ctx context.Context) []STUNResult
 	defer readerCancel()
 
 	var (
-		mu       sync.Mutex
-		pending  = make(map[[12]byte]chan stun.STUNQueryResult, len(n.stunServers))
-		readerWg sync.WaitGroup
+		mu           sync.Mutex
+		pending      = make(map[[12]byte]chan stun.STUNQueryResult, len(n.stunServers))
+		readerWg     sync.WaitGroup
+		successCount atomic.Int32
+		graceMu      sync.Mutex
+		graceTimer   *time.Timer
 	)
+	defer func() {
+		graceMu.Lock()
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+		graceMu.Unlock()
+	}()
 
 	stopCancel := context.AfterFunc(readerCtx, func() {
 		_ = n.udpConn.SetReadDeadline(time.Now())
@@ -283,6 +300,11 @@ func (n *NATDetector) queryMultipleSTUNServers(ctx context.Context) []STUNResult
 					}
 					result.Success = true
 					results[index] = result
+					if len(n.stunServers) > 2 && successCount.Add(1) == 2 {
+						graceMu.Lock()
+						graceTimer = time.AfterFunc(batchGracePeriod, batchCancel)
+						graceMu.Unlock()
+					}
 					return
 
 				case <-timer.C:

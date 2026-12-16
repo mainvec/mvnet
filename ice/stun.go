@@ -97,9 +97,11 @@ func (a *Agent) createICEBindingRequest(pair *CandidatePair, useCandidate bool) 
 		value:    []byte(username),
 	})
 
-	// PRIORITY
+	// PRIORITY: per RFC 8445 §7.1.1, connectivity checks MUST advertise the
+	// peer-reflexive candidate priority (typePref = 110), not host priority (126).
 	priorityBytes := make([]byte, 4)
-	binary.BigEndian.PutUint32(priorityBytes, pair.Local.Priority)
+	prflxPriority := candidatePriority(CandidatePeerReflexive, pair.Local.Component)
+	binary.BigEndian.PutUint32(priorityBytes, prflxPriority)
 	msg.attributes = append(msg.attributes, stunAttribute{
 		attrType: stunAttrPriority,
 		length:   4,
@@ -262,14 +264,28 @@ func parseSTUNMessage(data []byte) (*stunMessage, error) {
 
 // verifyIntegrity verifies STUN FINGERPRINT (if present) and MESSAGE-INTEGRITY
 // (HMAC-SHA1 keyed with password) per RFC 5389 §15.4–15.5.
+// Rejects duplicate MESSAGE-INTEGRITY attributes and any non-FINGERPRINT
+// attribute appearing after MESSAGE-INTEGRITY.
 func (msg *stunMessage) verifyIntegrity(password string) bool {
 	if len(msg.raw) < 20 || password == "" {
 		return false
 	}
 
-	var miAttr *stunAttribute
+	var (
+		miAttr *stunAttribute
+		sawMI  bool
+		sawFP  bool
+	)
 	for i := range msg.attributes {
 		attr := &msg.attributes[i]
+		if sawFP {
+			// RFC 5389 §15.5: FINGERPRINT must be the final attribute.
+			return false
+		}
+		if sawMI && attr.attrType != stunAttrFingerprint {
+			// RFC 5389 §15.4: no non-FINGERPRINT attributes may follow MESSAGE-INTEGRITY.
+			return false
+		}
 		switch attr.attrType {
 		case stunAttrFingerprint:
 			if attr.length != 4 || attr.offset+8 != len(msg.raw) {
@@ -280,11 +296,13 @@ func (msg *stunMessage) verifyIntegrity(password string) bool {
 			if got != expected {
 				return false
 			}
+			sawFP = true
 		case stunAttrMessageIntegrity:
-			if attr.length != 20 {
+			if sawMI || attr.length != 20 {
 				return false
 			}
 			miAttr = attr
+			sawMI = true
 		}
 	}
 
@@ -343,6 +361,14 @@ func (msg *stunMessage) getPriority() (uint32, bool) {
 // createXorMappedAddressAttribute creates an XOR-MAPPED-ADDRESS STUN attribute
 // for a binding response (supports both IPv4 and IPv6 per RFC 5389 §15.2).
 func createXorMappedAddressAttribute(addr *net.UDPAddr, transID [12]byte) stunAttribute {
+	if addr == nil || addr.IP == nil {
+		return stunAttribute{
+			attrType: stunAttrXorMappedAddr,
+			length:   8,
+			value:    make([]byte, 8),
+		}
+	}
+
 	if ip4 := addr.IP.To4(); ip4 != nil {
 		value := make([]byte, 8)
 		binary.BigEndian.PutUint16(value[0:2], 0x0001) // IPv4 family
@@ -360,6 +386,13 @@ func createXorMappedAddressAttribute(addr *net.UDPAddr, transID [12]byte) stunAt
 	}
 
 	ip16 := addr.IP.To16()
+	if ip16 == nil {
+		return stunAttribute{
+			attrType: stunAttrXorMappedAddr,
+			length:   8,
+			value:    make([]byte, 8),
+		}
+	}
 	value := make([]byte, 20)
 	binary.BigEndian.PutUint16(value[0:2], 0x0002) // IPv6 family
 	binary.BigEndian.PutUint16(value[2:4], uint16(addr.Port)^uint16(stunMagicCookie>>16))

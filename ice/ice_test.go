@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"hash/crc32"
 	"net"
 	"strings"
 	"testing"
@@ -1340,5 +1341,305 @@ func TestLocalIPv6ICE(t *testing.T) {
 	}
 	if string(buf[:n]) != string(msg) {
 		t.Errorf("received %q want %q", buf[:n], msg)
+	}
+}
+
+// ---------- Review Follow-Up Tests ----------
+
+func TestSTUNIntegrityRejectsTrailingAndDuplicateAttributes(t *testing.T) {
+	const pwd = "super-secret-ice-password"
+
+	msg := &stunMessage{
+		msgType: stunBindingRequest,
+		cookie:  stunMagicCookie,
+		transID: generateTransactionID(),
+		attributes: []stunAttribute{
+			{attrType: stunAttrUsername, length: 9, value: []byte("aaaa:bbbb")},
+		},
+	}
+
+	signed := msg.marshalSigned(pwd)
+	// Strip the 8-byte FINGERPRINT so we have [header + USERNAME + MESSAGE-INTEGRITY].
+	withoutFP := append([]byte(nil), signed[:len(signed)-8]...)
+
+	// 1. Append a forged USE-CANDIDATE after MESSAGE-INTEGRITY and recompute FINGERPRINT.
+	forged := append([]byte(nil), withoutFP...)
+	forged = append(forged, 0x00, 0x25, 0x00, 0x00) // USE-CANDIDATE (4 bytes)
+	binary.BigEndian.PutUint16(forged[2:4], uint16(len(forged)-20+8))
+	crc := crc32.ChecksumIEEE(forged) ^ stunFingerprintXOR
+	var fp [8]byte
+	binary.BigEndian.PutUint16(fp[0:2], stunAttrFingerprint)
+	binary.BigEndian.PutUint16(fp[2:4], 4)
+	binary.BigEndian.PutUint32(fp[4:8], crc)
+	forged = append(forged, fp[:]...)
+
+	parsedForged, err := parseSTUNMessage(forged)
+	if err != nil {
+		t.Fatalf("parseSTUNMessage(forged): %v", err)
+	}
+	if parsedForged.verifyIntegrity(pwd) {
+		t.Fatal("verifyIntegrity must reject non-FINGERPRINT attribute after MESSAGE-INTEGRITY")
+	}
+
+	// 2. Append a duplicate MESSAGE-INTEGRITY attribute.
+	miBytes := withoutFP[len(withoutFP)-24:]
+	dup := append([]byte(nil), withoutFP...)
+	dup = append(dup, miBytes...)
+	binary.BigEndian.PutUint16(dup[2:4], uint16(len(dup)-20))
+
+	parsedDup, err := parseSTUNMessage(dup)
+	if err != nil {
+		t.Fatalf("parseSTUNMessage(dup): %v", err)
+	}
+	if parsedDup.verifyIntegrity(pwd) {
+		t.Fatal("verifyIntegrity must reject duplicate MESSAGE-INTEGRITY attributes")
+	}
+}
+
+func TestXorMappedAddressNilSafe(t *testing.T) {
+	tid := generateTransactionID()
+	attr1 := createXorMappedAddressAttribute(nil, tid)
+	if attr1.attrType != stunAttrXorMappedAddr || attr1.length != 8 {
+		t.Errorf("unexpected attr for nil addr: %+v", attr1)
+	}
+	attr2 := createXorMappedAddressAttribute(&net.UDPAddr{}, tid)
+	if attr2.attrType != stunAttrXorMappedAddr || attr2.length != 8 {
+		t.Errorf("unexpected attr for nil IP: %+v", attr2)
+	}
+}
+
+func TestBindingRequestUsesPrflxPriority(t *testing.T) {
+	agent := NewAgent(DefaultConfig(), RoleControlling)
+	agent.SetRemoteCredentials("rufrag", "rpwd")
+
+	local := &Candidate{Type: CandidateHost, Component: 1}
+	local.calculatePriority()
+	remote := &Candidate{Type: CandidateHost, Component: 1}
+	remote.calculatePriority()
+
+	req := agent.createICEBindingRequest(&CandidatePair{Local: local, Remote: remote}, false)
+	prio, ok := req.getPriority()
+	if !ok {
+		t.Fatal("expected PRIORITY attribute on binding request")
+	}
+	wantPrflx := candidatePriority(CandidatePeerReflexive, 1)
+	if prio != wantPrflx {
+		t.Fatalf("binding request PRIORITY = %d, want prflx priority %d (host=%d)", prio, wantPrflx, local.Priority)
+	}
+	if prio >= local.Priority {
+		t.Fatalf("prflx priority %d must be strictly less than host priority %d", prio, local.Priority)
+	}
+}
+
+func TestAllowUnauthenticatedSTUNCompatMode(t *testing.T) {
+	connB, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addrB := connB.LocalAddr().(*net.UDPAddr)
+
+	cfg := DefaultConfig()
+	cfg.AllowUnauthenticatedSTUN = true
+	agentB := NewAgent(cfg, RoleControlled)
+	defer agentB.Close()
+
+	candB := &Candidate{
+		Type: CandidateHost, Foundation: "host_b", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: addrB.Port, Conn: connB,
+	}
+	candB.calculatePriority()
+	agentB.localCandidates = []*Candidate{candB}
+	agentB.SetRemoteCredentials("peerUfrag", "peerPass")
+
+	// Known signaled v0.4.1 peer socket.
+	knownPeer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer knownPeer.Close()
+	knownAddr := knownPeer.LocalAddr().(*net.UDPAddr)
+	knownCand := Candidate{
+		Type: CandidateHost, Foundation: "known_peer", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: knownAddr.Port,
+	}
+	knownCand.calculatePriority()
+	agentB.AddRemoteCandidates([]Candidate{knownCand})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	agentB.StartListening(ctx)
+
+	ufragB, _ := agentB.GetLocalCredentials()
+	unknownPeer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unknownPeer.Close()
+
+	// 1. Unsigned request with wrong USERNAME must be rejected even in compat mode.
+	badUserReq := &stunMessage{
+		msgType: stunBindingRequest,
+		cookie:  stunMagicCookie,
+		transID: generateTransactionID(),
+		attributes: []stunAttribute{
+			{attrType: stunAttrUsername, length: 9, value: []byte("bad:ufrag")},
+			{attrType: stunAttrUseCandidate, length: 0},
+		},
+	}
+	_, _ = unknownPeer.WriteToUDP(badUserReq.marshal(), addrB)
+	buf := make([]byte, 1500)
+	_ = unknownPeer.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+	if n, _, err := unknownPeer.ReadFromUDP(buf); err == nil {
+		t.Fatalf("expected wrong USERNAME to be rejected in compat mode, got %d bytes", n)
+	}
+
+	// 2. Unsigned request with valid USERNAME from unknown endpoint must NOT learn prflx or nominate.
+	validUser := ufragB + ":peerUfrag"
+	unsignedUnknown := &stunMessage{
+		msgType: stunBindingRequest,
+		cookie:  stunMagicCookie,
+		transID: generateTransactionID(),
+		attributes: []stunAttribute{
+			{attrType: stunAttrUsername, length: uint16(len(validUser)), value: []byte(validUser)},
+			{attrType: stunAttrUseCandidate, length: 0},
+		},
+	}
+	_, _ = unknownPeer.WriteToUDP(unsignedUnknown.marshal(), addrB)
+	time.Sleep(80 * time.Millisecond)
+
+	if agentB.SelectedPair() != nil {
+		t.Fatalf("unsigned unknown endpoint must not nominate in compat mode: %v", agentB.SelectedPair())
+	}
+	agentB.mu.RLock()
+	remoteCount := len(agentB.remoteCandidates)
+	agentB.mu.RUnlock()
+	if remoteCount != 1 {
+		t.Fatalf("unsigned unknown endpoint must not learn prflx candidate (remoteCount=%d, want 1)", remoteCount)
+	}
+
+	// 3. Unsigned request with valid USERNAME from known signaled peer succeeds and nominates (v0.4.1 interop).
+	unsignedKnown := &stunMessage{
+		msgType: stunBindingRequest,
+		cookie:  stunMagicCookie,
+		transID: generateTransactionID(),
+		attributes: []stunAttribute{
+			{attrType: stunAttrUsername, length: uint16(len(validUser)), value: []byte(validUser)},
+			{attrType: stunAttrUseCandidate, length: 0},
+		},
+	}
+	_, _ = knownPeer.WriteToUDP(unsignedKnown.marshal(), addrB)
+
+	nomPair, err := agentB.waitForNomination(ctx)
+	if err != nil {
+		t.Fatalf("expected known v0.4.1 peer nomination in compat mode: %v", err)
+	}
+	if nomPair.Remote.Port != knownAddr.Port {
+		t.Errorf("nominated remote port = %d, want %d", nomPair.Remote.Port, knownAddr.Port)
+	}
+}
+
+func TestDualStackSTUNGatherPerFamilyGrace(t *testing.T) {
+	// Fast IPv6 mock STUN server (replies immediately).
+	stunV6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.ParseIP("::1"), Port: 0})
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer stunV6.Close()
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := stunV6.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n < stun.STUN_HEADER_SIZE {
+				continue
+			}
+			var tid [12]byte
+			copy(tid[:], buf[8:20])
+			resp := &stunMessage{
+				msgType:    stunBindingResponse,
+				cookie:     stunMagicCookie,
+				transID:    tid,
+				attributes: []stunAttribute{createXorMappedAddressAttribute(from, tid)},
+			}
+			_, _ = stunV6.WriteToUDP(resp.marshal(), from)
+		}
+	}()
+
+	// Slower IPv4 mock STUN server (replies after 150ms > STUNGracePeriod 50ms).
+	stunV4, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stunV4.Close()
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := stunV4.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n < stun.STUN_HEADER_SIZE {
+				continue
+			}
+			var tid [12]byte
+			copy(tid[:], buf[8:20])
+			go func(dst *net.UDPAddr, id [12]byte) {
+				time.Sleep(150 * time.Millisecond)
+				mapped := &net.UDPAddr{IP: net.ParseIP("203.0.113.88"), Port: 55555}
+				resp := &stunMessage{
+					msgType:    stunBindingResponse,
+					cookie:     stunMagicCookie,
+					transID:    id,
+					attributes: []stunAttribute{createXorMappedAddressAttribute(mapped, id)},
+				}
+				_, _ = stunV4.WriteToUDP(resp.marshal(), dst)
+			}(from, tid)
+		}
+	}()
+
+	conn4, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.ParseIP("::1"), Port: 0})
+	if err != nil {
+		conn4.Close()
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.STUNServers = []string{stunV6.LocalAddr().String(), stunV4.LocalAddr().String()}
+	cfg.STUNGatherTimeout = 1 * time.Second
+	cfg.STUNGracePeriod = 50 * time.Millisecond // Shorter than IPv4's 150ms reply!
+
+	agent := NewAgent(cfg, RoleControlling)
+	defer agent.Close()
+
+	c4 := &Candidate{
+		Type: CandidateHost, Foundation: "h4", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: conn4.LocalAddr().(*net.UDPAddr).Port, Conn: conn4,
+	}
+	c4.calculatePriority()
+	c6 := &Candidate{
+		Type: CandidateHost, Foundation: "h6", Component: 1,
+		Address: net.ParseIP("::1"), Port: conn6.LocalAddr().(*net.UDPAddr).Port, Conn: conn6,
+	}
+	c6.calculatePriority()
+	agent.localCandidates = []*Candidate{c4, c6}
+
+	agent.gatherServerReflexiveCandidates(context.Background())
+
+	foundV4Srflx := false
+	for _, c := range agent.GetLocalCandidates() {
+		if c.Type == CandidateServerReflexive && c.Address.Equal(net.ParseIP("203.0.113.88")) && c.Port == 55555 {
+			foundV4Srflx = true
+		}
+	}
+	if !foundV4Srflx {
+		t.Fatal("IPv4 srflx candidate was cancelled prematurely by fast IPv6 STUN response")
 	}
 }
