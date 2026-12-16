@@ -2,11 +2,14 @@ package ice
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net"
 	"testing"
 	"time"
+
+	"github.com/mainvec/mvnet/stun"
 )
 
 func TestCandidatePriority(t *testing.T) {
@@ -671,8 +674,7 @@ func TestRejectUnauthenticatedBindingRequest(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	agentB.startReaders(ctx)
-	defer agentB.stopReaders()
+	agentB.StartListening(ctx)
 
 	attacker, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
 	if err != nil {
@@ -680,8 +682,9 @@ func TestRejectUnauthenticatedBindingRequest(t *testing.T) {
 	}
 	defer attacker.Close()
 
-	ufragB, pwdB := agentB.GetLocalCredentials()
+	ufragB, _ := agentB.GetLocalCredentials()
 
+	// 1. Unsigned USE-CANDIDATE request with valid USERNAME.
 	unsignedReq := &stunMessage{
 		msgType: stunBindingRequest,
 		cookie:  stunMagicCookie,
@@ -692,8 +695,12 @@ func TestRejectUnauthenticatedBindingRequest(t *testing.T) {
 		},
 	}
 	_, _ = attacker.WriteToUDP(unsignedReq.marshal(), addrB)
+
+	// 2. Signed with wrong password.
 	_, _ = attacker.WriteToUDP(unsignedReq.marshalSigned("wrong-password"), addrB)
 
+	// 3. Wrong USERNAME even with right password.
+	_, pwdB := agentB.GetLocalCredentials()
 	badUserReq := &stunMessage{
 		msgType: stunBindingRequest,
 		cookie:  stunMagicCookie,
@@ -705,6 +712,7 @@ func TestRejectUnauthenticatedBindingRequest(t *testing.T) {
 	}
 	_, _ = attacker.WriteToUDP(badUserReq.marshalSigned(pwdB), addrB)
 
+	// Attacker should receive no response.
 	buf := make([]byte, 1500)
 	_ = attacker.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
 	if n, _, err := attacker.ReadFromUDP(buf); err == nil {
@@ -723,6 +731,10 @@ func TestRejectUnauthenticatedBindingRequest(t *testing.T) {
 }
 
 func TestSymmetricToEasyPrflxNomination(t *testing.T) {
+	// Controlling Agent A sits behind a simulated port-rewriting Symmetric NAT proxy:
+	// - Agent A sends packets via proxyIn -> proxyOut (Port_X) -> Agent B.
+	// - Agent A's signaled srflx advertises a different port (Port_STUN != Port_X),
+	//   forcing Agent B to learn Port_X as a peer-reflexive (prflx) candidate.
 	connA, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -744,6 +756,8 @@ func TestSymmetricToEasyPrflxNomination(t *testing.T) {
 	addrB := connB.LocalAddr().(*net.UDPAddr)
 	proxyOutAddr := proxyOut.LocalAddr().(*net.UDPAddr)
 
+	// Forward A -> proxyOut -> B and B -> proxyOut -> A.
+	// Agent A targets proxyIn, which forwards via proxyOut (a distinct UDP port) to addrB.
 	proxyIn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
 	if err != nil {
 		connA.Close()
@@ -778,6 +792,7 @@ func TestSymmetricToEasyPrflxNomination(t *testing.T) {
 	cfg.STUNServers = nil
 	cfg.CheckTimeout = 2 * time.Second
 	cfg.NominationTimeout = 3 * time.Second
+	cfg.NominationGracePeriod = 150 * time.Millisecond
 
 	agentA := NewAgent(cfg, RoleControlling)
 	defer agentA.Close()
@@ -803,6 +818,7 @@ func TestSymmetricToEasyPrflxNomination(t *testing.T) {
 	agentA.SetRemoteCredentials(ufragB, pwdB)
 	agentB.SetRemoteCredentials(ufragA, pwdA)
 
+	// Agent A targets proxyIn (which NAT-rewrites source port to proxyOutAddr.Port toward B).
 	remoteBForA := Candidate{
 		Type: CandidateServerReflexive, Foundation: "srflx_b", Component: 1,
 		Address: net.ParseIP("127.0.0.1"), Port: proxyInAddr.Port,
@@ -810,6 +826,8 @@ func TestSymmetricToEasyPrflxNomination(t *testing.T) {
 	remoteBForA.calculatePriority()
 	agentA.AddRemoteCandidates([]Candidate{remoteBForA})
 
+	// Agent B only receives Agent A's stale STUN-mapped port (unreachable port 1),
+	// NOT proxyOutAddr.Port — so Agent B must learn proxyOutAddr as prflx.
 	staleRemoteA := Candidate{
 		Type: CandidateServerReflexive, Foundation: "srflx_a_stale", Component: 1,
 		Address: net.ParseIP("127.0.0.1"), Port: 1,
@@ -827,6 +845,7 @@ func TestSymmetricToEasyPrflxNomination(t *testing.T) {
 	chA := make(chan res, 1)
 	chB := make(chan res, 1)
 
+	agentB.StartListening(ctx)
 	go func() {
 		p, err := agentA.RunChecks(ctx)
 		chA <- res{p, err}
@@ -851,6 +870,7 @@ func TestSymmetricToEasyPrflxNomination(t *testing.T) {
 		t.Errorf("agent B remote port = %d, want proxyOut port %d", resB.pair.Remote.Port, proxyOutAddr.Port)
 	}
 
+	// Verify application data flows bidirectionally through the nominated prflx path.
 	payload := []byte("prflx-data-ok")
 	if _, err := resB.pair.Local.Conn.WriteToUDP(payload, resB.pair.Remote.addr()); err != nil {
 		t.Fatalf("B send: %v", err)
@@ -863,5 +883,291 @@ func TestSymmetricToEasyPrflxNomination(t *testing.T) {
 	}
 	if string(buf[:n]) != string(payload) {
 		t.Errorf("got %q want %q", buf[:n], payload)
+	}
+}
+
+// ---------- Issue #11: Fast WAN Nomination, Bounded STUN Gather, Pre-Answer Readers ----------
+
+func TestFastWANNomination(t *testing.T) {
+	connA, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connB, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		connA.Close()
+		t.Fatal(err)
+	}
+	// Blackhole socket that never responds, simulating unreachable LAN host candidates.
+	blackhole, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		connA.Close()
+		connB.Close()
+		t.Fatal(err)
+	}
+	defer blackhole.Close()
+
+	addrA := connA.LocalAddr().(*net.UDPAddr)
+	addrB := connB.LocalAddr().(*net.UDPAddr)
+	deadPort := blackhole.LocalAddr().(*net.UDPAddr).Port
+
+	cfg := DefaultConfig()
+	cfg.STUNServers = nil
+	cfg.CheckTimeout = 3 * time.Second // Long timeout that must NOT be waited out.
+	cfg.NominationTimeout = 5 * time.Second
+	cfg.NominationGracePeriod = 150 * time.Millisecond
+
+	agentA := NewAgent(cfg, RoleControlling)
+	defer agentA.Close()
+	agentB := NewAgent(cfg, RoleControlled)
+	defer agentB.Close()
+
+	candA := &Candidate{
+		Type: CandidateHost, Foundation: "host_a", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: addrA.Port, Conn: connA,
+	}
+	candA.calculatePriority()
+	agentA.localCandidates = []*Candidate{candA}
+
+	candB := &Candidate{
+		Type: CandidateHost, Foundation: "host_b", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: addrB.Port, Conn: connB,
+	}
+	candB.calculatePriority()
+	agentB.localCandidates = []*Candidate{candB}
+
+	ufragA, pwdA := agentA.GetLocalCredentials()
+	ufragB, pwdB := agentB.GetLocalCredentials()
+	agentA.SetRemoteCredentials(ufragB, pwdB)
+	agentB.SetRemoteCredentials(ufragA, pwdA)
+
+	// Each peer gets an unreachable higher-priority host candidate + a working srflx candidate.
+	deadHost := Candidate{
+		Type: CandidateHost, Foundation: "dead_host", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: deadPort,
+	}
+	deadHost.calculatePriority()
+
+	srflxB := Candidate{
+		Type: CandidateServerReflexive, Foundation: "srflx_b", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: addrB.Port,
+	}
+	srflxB.calculatePriority()
+
+	srflxA := Candidate{
+		Type: CandidateServerReflexive, Foundation: "srflx_a", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: addrA.Port,
+	}
+	srflxA.calculatePriority()
+
+	agentA.AddRemoteCandidates([]Candidate{deadHost, srflxB})
+	agentB.AddRemoteCandidates([]Candidate{deadHost, srflxA})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	type res struct {
+		pair *CandidatePair
+		err  error
+	}
+	chA := make(chan res, 1)
+	chB := make(chan res, 1)
+
+	start := time.Now()
+	go func() {
+		p, err := agentA.RunChecks(ctx)
+		chA <- res{p, err}
+	}()
+	go func() {
+		p, err := agentB.RunChecks(ctx)
+		chB <- res{p, err}
+	}()
+
+	resA := <-chA
+	resB := <-chB
+	elapsed := time.Since(start)
+
+	if resA.err != nil {
+		t.Fatalf("agent A RunChecks: %v", resA.err)
+	}
+	if resB.err != nil {
+		t.Fatalf("agent B RunChecks: %v", resB.err)
+	}
+	// Must nominate in ~NominationGracePeriod (~150ms), far below CheckTimeout (3s).
+	if elapsed > 1200*time.Millisecond {
+		t.Errorf("WAN nomination took %v (expected < 1.2s with 150ms grace window and 3s CheckTimeout)", elapsed)
+	}
+}
+
+func TestBoundedSTUNGatherTimeout(t *testing.T) {
+	// Start one responsive mock STUN server and one blackhole server.
+	goodSTUN, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer goodSTUN.Close()
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, from, err := goodSTUN.ReadFromUDP(buf)
+			if err != nil {
+				return
+			}
+			if n < stun.STUN_HEADER_SIZE {
+				continue
+			}
+			var tid [12]byte
+			copy(tid[:], buf[8:20])
+			pkt := make([]byte, stun.STUN_HEADER_SIZE+12)
+			binary.BigEndian.PutUint16(pkt[0:2], stun.STUN_BINDING_RESPONSE)
+			binary.BigEndian.PutUint16(pkt[2:4], 12)
+			binary.BigEndian.PutUint32(pkt[4:8], stun.STUN_MAGIC_COOKIE)
+			copy(pkt[8:20], tid[:])
+			binary.BigEndian.PutUint16(pkt[20:22], stun.STUN_ATTR_XOR_MAPPED_ADDRESS)
+			binary.BigEndian.PutUint16(pkt[22:24], 8)
+			binary.BigEndian.PutUint16(pkt[24:26], 0x0001)
+			binary.BigEndian.PutUint16(pkt[26:28], uint16(54321)^uint16(stun.STUN_MAGIC_COOKIE>>16))
+			xorIP := binary.BigEndian.Uint32(net.ParseIP("203.0.113.99").To4()) ^ stun.STUN_MAGIC_COOKIE
+			binary.BigEndian.PutUint32(pkt[28:32], xorIP)
+			_, _ = goodSTUN.WriteToUDP(pkt, from)
+		}
+	}()
+
+	deadSTUN, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer deadSTUN.Close()
+
+	// Test 1: Dead first STUN server + working second STUN server succeeds fast via staggering.
+	cfg := DefaultConfig()
+	cfg.STUNServers = []string{deadSTUN.LocalAddr().String(), goodSTUN.LocalAddr().String()}
+	cfg.STUNGatherTimeout = 800 * time.Millisecond
+	cfg.STUNGracePeriod = 150 * time.Millisecond
+
+	agent := NewAgent(cfg, RoleControlling)
+	defer agent.Close()
+
+	conn1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1 := &Candidate{
+		Type: CandidateHost, Foundation: "h1", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: conn1.LocalAddr().(*net.UDPAddr).Port, Conn: conn1,
+	}
+	c1.calculatePriority()
+	agent.localCandidates = []*Candidate{c1}
+
+	start := time.Now()
+	agent.gatherServerReflexiveCandidates(context.Background())
+	elapsed := time.Since(start)
+
+	if elapsed > 700*time.Millisecond {
+		t.Errorf("STUN gather with dead primary server took %v, expected < 700ms", elapsed)
+	}
+
+	foundSrflx := false
+	for _, c := range agent.GetLocalCandidates() {
+		if c.Type == CandidateServerReflexive && c.Address.Equal(net.ParseIP("203.0.113.99")) && c.Port == 54321 {
+			foundSrflx = true
+		}
+	}
+	if !foundSrflx {
+		t.Fatal("expected srflx candidate from backup STUN server")
+	}
+
+	// Test 2: All STUN servers dead -> bounded by STUNGatherTimeout.
+	cfg2 := DefaultConfig()
+	cfg2.STUNServers = []string{deadSTUN.LocalAddr().String()}
+	cfg2.STUNGatherTimeout = 250 * time.Millisecond
+	agent2 := NewAgent(cfg2, RoleControlling)
+	defer agent2.Close()
+
+	conn2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := &Candidate{
+		Type: CandidateHost, Foundation: "h2", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: conn2.LocalAddr().(*net.UDPAddr).Port, Conn: conn2,
+	}
+	c2.calculatePriority()
+	agent2.localCandidates = []*Candidate{c2}
+
+	start2 := time.Now()
+	agent2.gatherServerReflexiveCandidates(context.Background())
+	if elapsed2 := time.Since(start2); elapsed2 > 600*time.Millisecond {
+		t.Errorf("all-dead STUN gather took %v, expected <= 600ms (cap 250ms)", elapsed2)
+	}
+}
+
+func TestPreAnswerStartListening(t *testing.T) {
+	connA, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	connB, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		connA.Close()
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.STUNServers = nil
+	cfg.CheckTimeout = 2 * time.Second
+	cfg.NominationTimeout = 3 * time.Second
+
+	agentA := NewAgent(cfg, RoleControlling)
+	defer agentA.Close()
+	agentB := NewAgent(cfg, RoleControlled)
+	defer agentB.Close()
+
+	cA := &Candidate{
+		Type: CandidateHost, Foundation: "a", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: connA.LocalAddr().(*net.UDPAddr).Port, Conn: connA,
+	}
+	cA.calculatePriority()
+	cB := &Candidate{
+		Type: CandidateHost, Foundation: "b", Component: 1,
+		Address: net.ParseIP("127.0.0.1"), Port: connB.LocalAddr().(*net.UDPAddr).Port, Conn: connB,
+	}
+	cB.calculatePriority()
+
+	agentA.localCandidates = []*Candidate{cA}
+	agentB.localCandidates = []*Candidate{cB}
+
+	ufragA, pwdA := agentA.GetLocalCredentials()
+	ufragB, pwdB := agentB.GetLocalCredentials()
+	agentA.SetRemoteCredentials(ufragB, pwdB)
+	agentA.AddRemoteCandidates(agentB.GetLocalCandidates())
+
+	// Controlled agent starts listening BEFORE setting remote credentials or calling RunChecks.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	agentB.StartListening(ctx)
+
+	chA := make(chan error, 1)
+	go func() {
+		_, err := agentA.RunChecks(ctx)
+		chA <- err
+	}()
+
+	// Simulate signaling delay before controlled peer finishes setting remote info and calls RunChecks.
+	time.Sleep(80 * time.Millisecond)
+	agentB.SetRemoteCredentials(ufragA, pwdA)
+	agentB.AddRemoteCandidates(agentA.GetLocalCandidates())
+
+	pairB, errB := agentB.RunChecks(ctx)
+	errA := <-chA
+	if errA != nil {
+		t.Fatalf("agent A RunChecks: %v", errA)
+	}
+	if errB != nil {
+		t.Fatalf("agent B RunChecks: %v", errB)
+	}
+	if pairB == nil || !pairB.Nominated {
+		t.Fatalf("expected nominated pair on controlled agent, got %v", pairB)
 	}
 }

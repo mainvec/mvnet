@@ -21,22 +21,33 @@ type Config struct {
 	STUNServers              []string      // STUN servers for server-reflexive candidate discovery.
 	CheckTimeout             time.Duration // Per-check response timeout (default 1.5s).
 	NominationTimeout        time.Duration // How long controlled agent waits for nomination (default 10s).
+	NominationGracePeriod    time.Duration // Grace window after first non-host valid pair for host-host pairs (default 250ms).
+	STUNGatherTimeout        time.Duration // Overall cap for STUN srflx gathering (default 1.5s).
+	STUNGracePeriod          time.Duration // Extra wait after first srflx candidate before cancelling slow interfaces (default 300ms).
 	MaxChecks                int           // Maximum candidate pairs to check (default 64).
 	ExcludeSubnets           []*net.IPNet  // Subnets to exclude from host candidates (e.g., TUN/overlay).
 	AllowUnauthenticatedSTUN bool          // If true, accept STUN checks without USERNAME/MESSAGE-INTEGRITY (v0.4.1 compat).
 }
 
 const (
-	defaultMaxChecks = 64
+	defaultCheckTimeout          = 1500 * time.Millisecond
+	defaultNominationTimeout     = 10 * time.Second
+	defaultNominationGracePeriod = 250 * time.Millisecond
+	defaultSTUNGatherTimeout     = 1500 * time.Millisecond
+	defaultSTUNGracePeriod       = 300 * time.Millisecond
+	defaultMaxChecks             = 64
 )
 
 // DefaultConfig returns a Config with sensible defaults.
 func DefaultConfig() Config {
 	return Config{
-		STUNServers:       stun.PUBLIC_STUN_SERVERS,
-		CheckTimeout:      1500 * time.Millisecond,
-		NominationTimeout: 10 * time.Second,
-		MaxChecks:         defaultMaxChecks,
+		STUNServers:           stun.PUBLIC_STUN_SERVERS,
+		CheckTimeout:          defaultCheckTimeout,
+		NominationTimeout:     defaultNominationTimeout,
+		NominationGracePeriod: defaultNominationGracePeriod,
+		STUNGatherTimeout:     defaultSTUNGatherTimeout,
+		STUNGracePeriod:       defaultSTUNGracePeriod,
+		MaxChecks:             defaultMaxChecks,
 	}
 }
 
@@ -69,15 +80,16 @@ type Agent struct {
 	validPairs       []*CandidatePair
 	selectedPair     *CandidatePair
 
-	readers      map[*net.UDPConn]*socketReader
-	readersWg    sync.WaitGroup
-	triggeredWg  sync.WaitGroup
-	triggered    map[pairKey]bool
-	validPairCh  chan *CandidatePair
-	nominationCh chan *CandidatePair
-	mu           sync.RWMutex
-	logMu        sync.RWMutex
-	logf         func(format string, args ...any)
+	readers       map[*net.UDPConn]*socketReader
+	readersCancel context.CancelFunc
+	readersWg     sync.WaitGroup
+	triggeredWg   sync.WaitGroup
+	triggered     map[pairKey]bool
+	validPairCh   chan *CandidatePair
+	nominationCh  chan *CandidatePair
+	mu            sync.RWMutex
+	logMu         sync.RWMutex
+	logf          func(format string, args ...any)
 }
 
 // NewAgent creates a new ICE agent with the given configuration and role.
@@ -187,7 +199,7 @@ func (a *Agent) gatherHostCandidates() error {
 		// On Android, net.Interfaces() fails with "netlinkrib: permission denied"
 		// because apps can't access raw netlink sockets. Fall back to binding
 		// 0.0.0.0 and letting the OS route through the correct interface.
-		a.logf("list interfaces failed (expected on Android): %v; using wildcard bind", err)
+		a.debugf("list interfaces failed (expected on Android): %v; using wildcard bind", err)
 		return a.gatherHostCandidateWildcard()
 	}
 
@@ -209,7 +221,7 @@ func (a *Agent) gatherHostCandidates() error {
 			// similar overlays. These addresses never work for direct NAT
 			// traversal and STUN queries through them add seconds of delay.
 			if isCGNAT(ipNet.IP) {
-				a.logf("skipping CGNAT address %s on %s", ipNet.IP, iface.Name)
+				a.debugf("skipping CGNAT address %s on %s", ipNet.IP, iface.Name)
 				continue
 			}
 
@@ -217,13 +229,13 @@ func (a *Agent) gatherHostCandidates() error {
 			// interfaces). Gathering candidates on these creates non-functional
 			// "direct" paths that route through the overlay itself.
 			if a.isExcludedSubnet(ipNet.IP) {
-				a.logf("skipping excluded subnet address %s on %s", ipNet.IP, iface.Name)
+				a.debugf("skipping excluded subnet address %s on %s", ipNet.IP, iface.Name)
 				continue
 			}
 
 			conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ipNet.IP, Port: 0})
 			if err != nil {
-				a.logf("bind %s failed: %v", ipNet.IP, err)
+				a.debugf("bind %s failed: %v", ipNet.IP, err)
 				continue
 			}
 
@@ -242,7 +254,7 @@ func (a *Agent) gatherHostCandidates() error {
 			a.localCandidates = append(a.localCandidates, c)
 			a.mu.Unlock()
 
-			a.logf("host candidate: %s", c.String())
+			a.debugf("host candidate: %s", c.String())
 		}
 	}
 	return nil
@@ -258,9 +270,6 @@ func (a *Agent) gatherHostCandidateWildcard() error {
 
 	actualAddr := conn.LocalAddr().(*net.UDPAddr)
 
-	// On Android, LocalAddr() returns 0.0.0.0 which remote peers can't
-	// route to. Discover the real outbound IP by connecting a throwaway
-	// UDP socket — the kernel fills in the interface IP without sending.
 	candidateIP := actualAddr.IP
 	if candidateIP.IsUnspecified() {
 		probe, dialErr := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53})
@@ -268,7 +277,7 @@ func (a *Agent) gatherHostCandidateWildcard() error {
 			if localAddr, ok := probe.LocalAddr().(*net.UDPAddr); ok && !localAddr.IP.IsUnspecified() {
 				candidateIP = localAddr.IP
 			}
-			probe.Close()
+			_ = probe.Close()
 		}
 	}
 
@@ -286,7 +295,7 @@ func (a *Agent) gatherHostCandidateWildcard() error {
 	a.localCandidates = append(a.localCandidates, c)
 	a.mu.Unlock()
 
-	a.logf("host candidate (wildcard): %s", c.String())
+	a.debugf("host candidate (wildcard): %s", c.String())
 	return nil
 }
 
@@ -321,15 +330,24 @@ func (a *Agent) gatherServerReflexiveCandidates(ctx context.Context) {
 			hosts = append(hosts, c)
 		}
 	}
+	servers := append([]string(nil), a.config.STUNServers...)
+	gatherTimeout := a.config.STUNGatherTimeout
+	if gatherTimeout <= 0 {
+		gatherTimeout = defaultSTUNGatherTimeout
+	}
+	gracePeriod := a.config.STUNGracePeriod
+	if gracePeriod <= 0 {
+		gracePeriod = defaultSTUNGracePeriod
+	}
 	a.mu.RUnlock()
 
-	if len(hosts) == 0 || len(a.config.STUNServers) == 0 {
+	if len(hosts) == 0 || len(servers) == 0 {
 		return
 	}
 
-	// Query all host candidates in parallel to avoid sequential STUN
-	// timeouts on unreachable interfaces (VPN, VM) eating into the
-	// overall hole-punch deadline.
+	gatherCtx, gatherCancel := context.WithTimeout(ctx, gatherTimeout)
+	defer gatherCancel()
+
 	type srflxResult struct {
 		host   *Candidate
 		result stun.STUNQueryResult
@@ -342,30 +360,38 @@ func (a *Agent) gatherServerReflexiveCandidates(ctx context.Context) {
 		wg.Add(1)
 		go func(hc *Candidate) {
 			defer wg.Done()
-			for _, server := range a.config.STUNServers {
-				if ctx.Err() != nil {
-					return
-				}
-				result, err := stun.QuerySTUNServerWithConn(hc.Conn, server)
-				// Reset deadline set by stun package.
-				hc.Conn.SetDeadline(time.Time{})
-				if err != nil {
-					a.logf("STUN %s via %s failed: %v", server, hc.Address, err)
-					continue
-				}
-				resultCh <- srflxResult{host: hc, result: result, server: server}
-				return // One srflx per host candidate.
+			res, server, ok := a.querySTUNForHost(gatherCtx, hc, servers)
+			if ok {
+				resultCh <- srflxResult{host: hc, result: res, server: server}
 			}
 		}(hc)
 	}
 
-	// Close channel once all goroutines are done.
 	go func() {
 		wg.Wait()
 		close(resultCh)
 	}()
 
+	var graceTimer *time.Timer
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
 	for r := range resultCh {
+		// Once the first srflx arrives, cap remaining slow/unreachable interfaces
+		// to STUNGracePeriod so dead Docker/VM interfaces don't stall gathering.
+		if graceTimer == nil {
+			graceTimer = time.AfterFunc(gracePeriod, gatherCancel)
+		}
+
+		// Skip redundant srflx candidate when mapped address equals host address (Open NAT / global IPv6).
+		if r.result.IP.Equal(r.host.Address) && r.result.Port == r.host.Port {
+			a.debugf("srflx matches host %s (via %s), skipping duplicate", r.host.String(), r.server)
+			continue
+		}
+
 		c := &Candidate{
 			Type:        CandidateServerReflexive,
 			Foundation:  fmt.Sprintf("srflx_%s_%d", r.result.IP, r.result.Port),
@@ -382,8 +408,133 @@ func (a *Agent) gatherServerReflexiveCandidates(ctx context.Context) {
 		a.localCandidates = append(a.localCandidates, c)
 		a.mu.Unlock()
 
-		a.logf("srflx candidate: %s (via %s)", c.String(), r.server)
+		a.debugf("srflx candidate: %s (via %s)", c.String(), r.server)
 	}
+}
+
+// querySTUNForHost races STUN queries across servers on hc.Conn with short
+// staggering and strict Transaction ID matching, returning the first response.
+func (a *Agent) querySTUNForHost(ctx context.Context, hc *Candidate, servers []string) (stun.STUNQueryResult, string, bool) {
+	if ctx.Err() != nil {
+		return stun.ZERO_STUNQueryResult, "", false
+	}
+
+	ipNet := "ip4"
+	if hc.Address != nil && hc.Address.To4() == nil {
+		ipNet = "ip6"
+	}
+
+	hcCtx, hcCancel := context.WithCancel(ctx)
+	defer hcCancel()
+
+	stopUnblock := context.AfterFunc(hcCtx, func() {
+		_ = hc.Conn.SetDeadline(time.Now())
+	})
+	defer func() {
+		stopUnblock()
+		_ = hc.Conn.SetDeadline(time.Time{})
+	}()
+
+	var (
+		mu      sync.Mutex
+		pending = make(map[[12]byte]string, len(servers))
+		sendWg  sync.WaitGroup
+	)
+
+	// Stagger probes across STUN servers (0ms, 150ms, 300ms, ...) so a dead
+	// primary server does not stall discovery by 2s per server.
+	for i, srv := range servers {
+		delay := time.Duration(i) * 150 * time.Millisecond
+		sendWg.Add(1)
+		go func(serverAddr string, d time.Duration) {
+			defer sendWg.Done()
+			if d > 0 {
+				t := time.NewTimer(d)
+				select {
+				case <-t.C:
+				case <-hcCtx.Done():
+					t.Stop()
+					return
+				}
+			}
+
+			addr, err := stun.ResolveUDPAddrContext(hcCtx, ipNet, serverAddr)
+			if err != nil {
+				a.debugf("STUN resolve %s via %s failed: %v", serverAddr, hc.Address, err)
+				return
+			}
+
+			pkt, tid := stun.NewBindingRequest()
+			mu.Lock()
+			pending[tid] = serverAddr
+			mu.Unlock()
+
+			if _, err := hc.Conn.WriteToUDP(pkt, addr); err != nil {
+				a.debugf("STUN send %s via %s failed: %v", serverAddr, hc.Address, err)
+				return
+			}
+
+			// Single retransmit after 350ms in case of packet loss.
+			t := time.NewTimer(350 * time.Millisecond)
+			select {
+			case <-t.C:
+				_, _ = hc.Conn.WriteToUDP(pkt, addr)
+			case <-hcCtx.Done():
+				t.Stop()
+			}
+		}(srv, delay)
+	}
+
+	buf := make([]byte, 1500)
+	if deadline, ok := hcCtx.Deadline(); ok {
+		_ = hc.Conn.SetReadDeadline(deadline)
+	}
+
+	var (
+		foundRes stun.STUNQueryResult
+		foundSrv string
+		foundOK  bool
+	)
+
+	for hcCtx.Err() == nil {
+		n, _, err := hc.Conn.ReadFromUDP(buf)
+		if err != nil {
+			break
+		}
+		if n < stun.STUN_HEADER_SIZE {
+			continue
+		}
+		var tid [12]byte
+		copy(tid[:], buf[8:20])
+
+		mu.Lock()
+		srv, ok := pending[tid]
+		mu.Unlock()
+		if !ok {
+			continue
+		}
+
+		res, parseErr := stun.ParseBindingResponse(buf[:n], tid)
+		if parseErr != nil || !res.Valid {
+			continue
+		}
+		foundRes = res
+		foundSrv = srv
+		foundOK = true
+		break
+	}
+
+	hcCancel()
+	sendWg.Wait()
+	return foundRes, foundSrv, foundOK
+}
+
+// StartListening starts socket readers on all currently gathered local candidate
+// sockets. Call this before sending an ICE offer/answer over signaling so the
+// agent can immediately respond to incoming STUN probes without a startup race.
+// It is idempotent and readers are automatically cleaned up by RunChecks or Close.
+func (a *Agent) StartListening(ctx context.Context) {
+	a.startReaders(ctx)
 }
 
 // ---------- Connectivity Checks ----------
@@ -400,7 +551,7 @@ func (a *Agent) RunChecks(ctx context.Context) (*CandidatePair, error) {
 		return nil, fmt.Errorf("no candidate pairs to check")
 	}
 
-	// Start socket readers for all local candidate sockets.
+	// Start socket readers for all local candidate sockets (idempotent if StartListening was called).
 	a.startReaders(ctx)
 	defer a.stopReaders()
 
@@ -408,8 +559,12 @@ func (a *Agent) RunChecks(ctx context.Context) (*CandidatePair, error) {
 	if maxChecks <= 0 {
 		maxChecks = defaultMaxChecks
 	}
-	pairs := selectCheckPairs(a.checklist, maxChecks)
+	gracePeriod := a.config.NominationGracePeriod
+	if gracePeriod <= 0 {
+		gracePeriod = defaultNominationGracePeriod
+	}
 
+	pairs := selectCheckPairs(a.checklist, maxChecks)
 	a.debugf("checking %d candidate pairs in parallel (role=%s)", len(pairs), a.role)
 
 	// Launch all checks with 20ms pacing.
@@ -424,8 +579,10 @@ func (a *Agent) RunChecks(ctx context.Context) (*CandidatePair, error) {
 		success bool
 	}
 	resultCh := make(chan checkResult, len(pairs))
+	pendingPairs := make(map[*CandidatePair]bool, len(pairs))
 
 	for i, pair := range pairs {
+		pendingPairs[pair] = true
 		delay := time.Duration(i) * 20 * time.Millisecond
 		checkWg.Add(1)
 		go func(p *CandidatePair, d time.Duration) {
@@ -445,13 +602,61 @@ func (a *Agent) RunChecks(ctx context.Context) (*CandidatePair, error) {
 		}(pair, delay)
 	}
 
-	// Collect results; break early on host-host success.
-	foundHostHost := false
-	succeeded := 0
-	failed := 0
-	for i := 0; i < len(pairs) && !foundHostHost; i++ {
+	hasHigherPending := func(bestPrio uint64) bool {
+		for p := range pendingPairs {
+			if p.Priority > bestPrio {
+				return true
+			}
+		}
+		return false
+	}
+
+	var (
+		bestValid       *CandidatePair
+		graceTimer      *time.Timer
+		graceCh         <-chan time.Time
+		nominatedEarly  *CandidatePair
+		nominationWatch <-chan *CandidatePair
+		succeeded       int
+		failed          int
+		doneCollecting  bool
+	)
+	if a.role == RoleControlled {
+		nominationWatch = a.nominationCh
+	}
+	defer func() {
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+	}()
+
+	onValidPair := func(p *CandidatePair) {
+		if bestValid == nil || p.Priority > bestValid.Priority {
+			bestValid = p
+		}
+		if isHostHostPair(p) {
+			a.debugf("host-host pair found, cancelling remaining checks")
+			checkCancel()
+			doneCollecting = true
+			return
+		}
+		if !hasHigherPending(bestValid.Priority) {
+			a.debugf("best possible pair succeeded, cancelling remaining checks")
+			checkCancel()
+			doneCollecting = true
+			return
+		}
+		if graceTimer == nil {
+			a.debugf("valid non-host pair found, starting %s grace window for higher-priority pairs", gracePeriod)
+			graceTimer = time.NewTimer(gracePeriod)
+			graceCh = graceTimer.C
+		}
+	}
+
+	for len(pendingPairs) > 0 && !doneCollecting {
 		select {
 		case r := <-resultCh:
+			delete(pendingPairs, r.pair)
 			if r.success {
 				succeeded++
 				a.mu.Lock()
@@ -459,30 +664,52 @@ func (a *Agent) RunChecks(ctx context.Context) (*CandidatePair, error) {
 				r.pair.Valid = true
 				a.validPairs = append(a.validPairs, r.pair)
 				pairStr := r.pair.String()
-				isHostHost := r.pair.Local.Type == CandidateHost && r.pair.Remote.Type == CandidateHost
 				a.mu.Unlock()
-				a.logf("valid pair: %s", pairStr)
-
-				if isHostHost {
-					a.logf("host-host pair found, cancelling remaining checks")
-					checkCancel()
-					foundHostHost = true
-				}
+				a.debugf("valid pair: %s", pairStr)
+				onValidPair(r.pair)
 			} else {
 				failed++
 				a.mu.Lock()
 				r.pair.State = PairStateFailed
 				a.mu.Unlock()
+				if bestValid != nil && !hasHigherPending(bestValid.Priority) {
+					a.debugf("no higher-priority pairs remaining, cancelling remaining checks")
+					checkCancel()
+					doneCollecting = true
+				}
 			}
+		case tp := <-a.validPairCh:
+			succeeded++
+			onValidPair(tp)
+		case pair := <-nominationWatch:
+			a.mu.RLock()
+			pairStr := pair.String()
+			a.mu.RUnlock()
+			a.debugf("received early nomination during checks: %s", pairStr)
+			nominatedEarly = pair
+			checkCancel()
+			doneCollecting = true
+		case <-graceCh:
+			a.debugf("nomination grace period elapsed, cancelling remaining checks")
+			checkCancel()
+			doneCollecting = true
 		case <-ctx.Done():
-			a.logf("context expired during checks (%d succeeded, %d failed, %d pending)",
-				succeeded, failed, len(pairs)-i)
+			a.debugf("context expired during checks (%d succeeded, %d failed, %d pending)",
+				succeeded, failed, len(pendingPairs))
 			return nil, ctx.Err()
 		}
 	}
 
-	a.logf("connectivity checks done: %d succeeded, %d failed out of %d pairs",
+	// Ensure all check goroutines exit before proceeding to nomination or returning.
+	checkCancel()
+	checkWg.Wait()
+
+	a.debugf("connectivity checks done: %d succeeded, %d failed out of %d pairs",
 		succeeded, failed, len(pairs))
+
+	if nominatedEarly != nil {
+		return nominatedEarly, nil
+	}
 
 	// Nomination phase.
 	if a.role == RoleControlling {
@@ -653,23 +880,36 @@ func (a *Agent) performConnectivityCheck(ctx context.Context, pair *CandidatePai
 
 	// Send initial request.
 	if _, err := pair.Local.Conn.WriteToUDP(reqData, remoteAddr); err != nil {
-		a.logf("send check to %s failed: %v", remoteAddr, err)
+		a.debugf("send check to %s failed: %v", remoteAddr, err)
 		return false
 	}
 
-	// Retransmit every 500ms until timeout (handles startup race where
-	// the remote agent's readers aren't running yet).
-	retransmit := time.NewTicker(500 * time.Millisecond)
+	checkTimeout := a.config.CheckTimeout
+	if checkTimeout <= 0 {
+		checkTimeout = defaultCheckTimeout
+	}
+
+	// Exponential retransmit backoff: 50ms -> 100ms -> 200ms -> 400ms -> 500ms (cap).
+	backoff := 50 * time.Millisecond
+	const maxBackoff = 500 * time.Millisecond
+	retransmit := time.NewTimer(backoff)
 	defer retransmit.Stop()
-	deadline := time.After(a.config.CheckTimeout)
+
+	deadline := time.NewTimer(checkTimeout)
+	defer deadline.Stop()
 
 	for {
 		select {
 		case resp := <-respCh:
 			return resp != nil && resp.msgType == stunBindingResponse
 		case <-retransmit.C:
-			pair.Local.Conn.WriteToUDP(reqData, remoteAddr) // retry, ignore error
-		case <-deadline:
+			_, _ = pair.Local.Conn.WriteToUDP(reqData, remoteAddr)
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
+			}
+			retransmit.Reset(backoff)
+		case <-deadline.C:
 			return false
 		case <-ctx.Done():
 			return false
@@ -694,7 +934,7 @@ func (a *Agent) nominate(ctx context.Context) (*CandidatePair, error) {
 	bestStr := best.String()
 	a.mu.RUnlock()
 
-	a.logf("nominating: %s", bestStr)
+	a.debugf("nominating: %s", bestStr)
 
 	// Send USE-CANDIDATE check.
 	if !a.performConnectivityCheck(ctx, best, true) {
@@ -707,12 +947,19 @@ func (a *Agent) nominate(ctx context.Context) (*CandidatePair, error) {
 	selectedStr := best.String()
 	a.mu.Unlock()
 
-	a.logf("nominated: %s", selectedStr)
+	a.debugf("nominated: %s", selectedStr)
 	return best, nil
 }
 
 func (a *Agent) waitForNomination(ctx context.Context) (*CandidatePair, error) {
-	a.logf("waiting for nomination (timeout=%s)", a.config.NominationTimeout)
+	nomTimeout := a.config.NominationTimeout
+	if nomTimeout <= 0 {
+		nomTimeout = defaultNominationTimeout
+	}
+	a.debugf("waiting for nomination (timeout=%s)", nomTimeout)
+
+	timer := time.NewTimer(nomTimeout)
+	defer timer.Stop()
 
 	select {
 	case pair := <-a.nominationCh:
@@ -721,9 +968,9 @@ func (a *Agent) waitForNomination(ctx context.Context) (*CandidatePair, error) {
 		a.mu.RLock()
 		pairStr := pair.String()
 		a.mu.RUnlock()
-		a.logf("received nomination: %s", pairStr)
+		a.debugf("received nomination: %s", pairStr)
 		return pair, nil
-	case <-time.After(a.config.NominationTimeout):
+	case <-timer.C:
 		// Fallback: pick best valid pair if nomination signal was missed.
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -736,7 +983,10 @@ func (a *Agent) waitForNomination(ctx context.Context) (*CandidatePair, error) {
 			}
 			best.Nominated = true
 			a.selectedPair = best
-			a.logf("nomination timeout, using best valid pair: %s", best.String())
+			bestStr := best.String()
+			a.mu.Unlock()
+			a.debugf("nomination timeout, using best valid pair: %s", bestStr)
+			a.mu.Lock()
 			return best, nil
 		}
 		return nil, fmt.Errorf("nomination timeout, no valid pairs")
@@ -755,11 +1005,21 @@ type socketReader struct {
 	pending map[[12]byte]chan *stunMessage
 	mu      sync.Mutex
 	stopCh  chan struct{}
+	doneCh  chan struct{}
 }
 
 func (a *Agent) startReaders(ctx context.Context) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+
+	readerCtx, cancel := context.WithCancel(ctx)
+	prevCancel := a.readersCancel
+	a.readersCancel = func() {
+		cancel()
+		if prevCancel != nil {
+			prevCancel()
+		}
+	}
 
 	seen := make(map[*net.UDPConn]bool)
 	for _, c := range a.localCandidates {
@@ -768,29 +1028,53 @@ func (a *Agent) startReaders(ctx context.Context) {
 		}
 		seen[c.Conn] = true
 
+		// Skip sockets that already have a live reader (idempotent with StartListening).
+		if existing, ok := a.readers[c.Conn]; ok {
+			select {
+			case <-existing.doneCh:
+				// Previous reader exited; replace it.
+			default:
+				continue
+			}
+		}
+
 		sr := &socketReader{
 			conn:    c.Conn,
 			agent:   a,
 			pending: make(map[[12]byte]chan *stunMessage),
 			stopCh:  make(chan struct{}),
+			doneCh:  make(chan struct{}),
 		}
 		a.readers[c.Conn] = sr
 		a.readersWg.Add(1)
-		go func() {
+		go func(r *socketReader) {
 			defer a.readersWg.Done()
-			sr.readLoop(ctx)
-		}()
+			defer close(r.doneCh)
+			r.readLoop(readerCtx)
+		}(sr)
 	}
 }
 
 func (a *Agent) stopReaders() {
 	a.mu.Lock()
+	if len(a.readers) == 0 && a.readersCancel == nil {
+		a.mu.Unlock()
+		return
+	}
+	if a.readersCancel != nil {
+		a.readersCancel()
+		a.readersCancel = nil
+	}
 	for _, sr := range a.readers {
-		close(sr.stopCh)
+		select {
+		case <-sr.stopCh:
+		default:
+			close(sr.stopCh)
+		}
 	}
 	// Force blocking reads to unblock immediately.
 	for conn := range a.readers {
-		conn.SetReadDeadline(time.Now())
+		_ = conn.SetReadDeadline(time.Now())
 	}
 	a.mu.Unlock()
 
@@ -801,7 +1085,7 @@ func (a *Agent) stopReaders() {
 	// Reset deadlines so sockets are clean for post-ICE use.
 	a.mu.Lock()
 	for conn := range a.readers {
-		conn.SetReadDeadline(time.Time{})
+		_ = conn.SetReadDeadline(time.Time{})
 	}
 	a.readers = make(map[*net.UDPConn]*socketReader)
 	a.triggered = make(map[pairKey]bool)
@@ -958,10 +1242,11 @@ func (a *Agent) learnOrFindRemoteCandidate(remoteAddr *net.UDPAddr, req *stunMes
 	}
 
 	a.mu.Lock()
+	defer a.mu.Unlock()
+
 	for _, rc := range a.remoteCandidates {
 		rcAddr, rcOK := canonicalAddr(rc.Address)
 		if rcOK && rcAddr == rAddr && rc.Port == remoteAddr.Port {
-			a.mu.Unlock()
 			return rc
 		}
 	}
@@ -984,6 +1269,7 @@ func (a *Agent) learnOrFindRemoteCandidate(remoteAddr *net.UDPAddr, req *stunMes
 	a.remoteCandidates = append(a.remoteCandidates, prflx)
 	a.mu.Unlock()
 	a.debugf("learned peer-reflexive candidate: %s", prflx.String())
+	a.mu.Lock()
 	return prflx
 }
 
@@ -997,6 +1283,7 @@ func (a *Agent) scheduleTriggeredCheck(ctx context.Context, conn *net.UDPConn, r
 	key := pairKey{conn: conn, remoteIP: rAddr, remotePort: remoteCand.Port}
 
 	a.mu.Lock()
+	// Skip if reader is already shutting down.
 	sr, readerActive := a.readers[conn]
 	if !readerActive {
 		a.mu.Unlock()
@@ -1009,6 +1296,7 @@ func (a *Agent) scheduleTriggeredCheck(ctx context.Context, conn *net.UDPConn, r
 	default:
 	}
 
+	// Skip if already validated or already triggered.
 	if a.triggered[key] {
 		a.mu.Unlock()
 		return
@@ -1088,6 +1376,7 @@ func (a *Agent) handleNomination(conn *net.UDPConn, remoteAddr *net.UDPAddr) {
 
 	a.mu.Lock()
 
+	// Look for the matching pair in the valid list first.
 	for _, pair := range a.validPairs {
 		pAddr, pOK := canonicalAddr(pair.Remote.Address)
 		if pair.Local.Conn == conn && pOK && pAddr == rAddr && pair.Remote.Port == remoteAddr.Port {
@@ -1104,6 +1393,8 @@ func (a *Agent) handleNomination(conn *net.UDPConn, remoteAddr *net.UDPAddr) {
 		}
 	}
 
+	// Triggered/prflx scenario: pair not yet validated from our side.
+	// Prefer base host local candidate sharing conn.
 	var localCand *Candidate
 	for _, lc := range a.localCandidates {
 		if lc.Conn == conn {
@@ -1168,15 +1459,17 @@ func (a *Agent) CloseUnselected() error {
 	return nil
 }
 
-// Close closes all candidate sockets including the selected pair's.
+// Close stops any active listeners and closes all candidate sockets including the selected pair's.
 func (a *Agent) Close() error {
+	a.stopReaders()
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	closed := make(map[*net.UDPConn]bool)
 	for _, c := range a.localCandidates {
 		if c.Conn != nil && !closed[c.Conn] {
-			c.Conn.Close()
+			_ = c.Conn.Close()
 			closed[c.Conn] = true
 		}
 	}
