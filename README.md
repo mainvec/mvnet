@@ -24,7 +24,6 @@ Then import the package you need. For example:
 package main
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/mainvec/mvnet/stun"
@@ -36,7 +35,7 @@ func main() {
 		fmt.Println("STUN query failed:", err)
 		return
 	}
-	fmt.Printf("Public address: %s\n", result.PublicAddr)
+	fmt.Printf("Public address: %s:%d\n", result.IP, result.Port)
 }
 ```
 
