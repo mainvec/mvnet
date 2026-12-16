@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strconv"
 )
 
 // CandidateType represents the type of an ICE candidate.
@@ -110,7 +111,11 @@ type Candidate struct {
 }
 
 func (c *Candidate) String() string {
-	return fmt.Sprintf("%s %s:%d (priority: %d)", c.Type, c.Address, c.Port, c.Priority)
+	host := ""
+	if c.Address != nil {
+		host = c.Address.String()
+	}
+	return fmt.Sprintf("%s %s (priority: %d)", c.Type, net.JoinHostPort(host, strconv.Itoa(c.Port)), c.Priority)
 }
 
 // Close closes the candidate's UDP socket.

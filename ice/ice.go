@@ -198,7 +198,7 @@ func (a *Agent) gatherHostCandidates() error {
 	if err != nil {
 		// On Android, net.Interfaces() fails with "netlinkrib: permission denied"
 		// because apps can't access raw netlink sockets. Fall back to binding
-		// 0.0.0.0 and letting the OS route through the correct interface.
+		// wildcard sockets and letting the OS route through the correct interface.
 		a.debugf("list interfaces failed (expected on Android): %v; using wildcard bind", err)
 		return a.gatherHostCandidateWildcard()
 	}
@@ -213,38 +213,61 @@ func (a *Agent) gatherHostCandidates() error {
 		}
 		for _, addr := range addrs {
 			ipNet, ok := addr.(*net.IPNet)
-			if !ok || ipNet.IP.To4() == nil || ipNet.IP.IsLinkLocalUnicast() {
+			if !ok || ipNet.IP == nil {
+				continue
+			}
+			ip := ipNet.IP
+			if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 				continue
 			}
 
-			// Skip CGNAT range (100.64.0.0/10) — used by Tailscale and
-			// similar overlays. These addresses never work for direct NAT
-			// traversal and STUN queries through them add seconds of delay.
-			if isCGNAT(ipNet.IP) {
-				a.debugf("skipping CGNAT address %s on %s", ipNet.IP, iface.Name)
+			var (
+				network string
+				bindIP  net.IP
+			)
+			if ip4 := ip.To4(); ip4 != nil {
+				// Skip CGNAT range (100.64.0.0/10) — used by Tailscale and
+				// similar overlays. These addresses never work for direct NAT
+				// traversal and STUN queries through them add seconds of delay.
+				if isCGNAT(ip4) {
+					a.debugf("skipping CGNAT address %s on %s", ip4, iface.Name)
+					continue
+				}
+				network = "udp4"
+				bindIP = ip4
+			} else if ip16 := ip.To16(); ip16 != nil {
+				// Only gather globally routable IPv6 addresses; skip ULA (fc00::/7)
+				// and non-global addresses which commonly belong to local overlays/Docker/Thread.
+				if !ip16.IsGlobalUnicast() || ip16.IsPrivate() {
+					a.debugf("skipping non-global/ULA IPv6 address %s on %s", ip16, iface.Name)
+					continue
+				}
+				network = "udp6"
+				bindIP = ip16
+			} else {
 				continue
 			}
 
 			// Skip addresses in explicitly excluded subnets (e.g., TUN/overlay
 			// interfaces). Gathering candidates on these creates non-functional
 			// "direct" paths that route through the overlay itself.
-			if a.isExcludedSubnet(ipNet.IP) {
-				a.debugf("skipping excluded subnet address %s on %s", ipNet.IP, iface.Name)
+			if a.isExcludedSubnet(bindIP) {
+				a.debugf("skipping excluded subnet address %s on %s", bindIP, iface.Name)
 				continue
 			}
 
-			conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ipNet.IP, Port: 0})
+			conn, err := net.ListenUDP(network, &net.UDPAddr{IP: bindIP, Port: 0})
 			if err != nil {
-				a.debugf("bind %s failed: %v", ipNet.IP, err)
+				a.debugf("bind %s (%s) failed: %v", bindIP, network, err)
 				continue
 			}
 
 			actualAddr := conn.LocalAddr().(*net.UDPAddr)
 			c := &Candidate{
 				Type:       CandidateHost,
-				Foundation: fmt.Sprintf("host_%s", ipNet.IP),
+				Foundation: fmt.Sprintf("host_%s", bindIP),
 				Component:  1,
-				Address:    ipNet.IP,
+				Address:    bindIP,
 				Port:       actualAddr.Port,
 				Conn:       conn,
 			}
@@ -260,42 +283,75 @@ func (a *Agent) gatherHostCandidates() error {
 	return nil
 }
 
-// gatherHostCandidateWildcard creates a single host candidate bound to 0.0.0.0.
+// gatherHostCandidateWildcard creates wildcard host candidates (IPv4 and best-effort IPv6).
 // Used as a fallback on platforms where net.Interfaces() is unavailable (Android).
 func (a *Agent) gatherHostCandidateWildcard() error {
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
-	if err != nil {
-		return fmt.Errorf("wildcard bind failed: %w", err)
+	var added int
+
+	// IPv4 wildcard bind.
+	if conn4, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0}); err == nil {
+		actualAddr := conn4.LocalAddr().(*net.UDPAddr)
+		candidateIP := actualAddr.IP
+		if candidateIP.IsUnspecified() {
+			if probe, dialErr := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53}); dialErr == nil {
+				if localAddr, ok := probe.LocalAddr().(*net.UDPAddr); ok && !localAddr.IP.IsUnspecified() {
+					candidateIP = localAddr.IP
+				}
+				_ = probe.Close()
+			}
+		}
+		c := &Candidate{
+			Type:       CandidateHost,
+			Foundation: "host_wildcard_v4",
+			Component:  1,
+			Address:    candidateIP,
+			Port:       actualAddr.Port,
+			Conn:       conn4,
+		}
+		c.calculatePriority()
+
+		a.mu.Lock()
+		a.localCandidates = append(a.localCandidates, c)
+		a.mu.Unlock()
+		a.debugf("host candidate (wildcard v4): %s", c.String())
+		added++
 	}
 
-	actualAddr := conn.LocalAddr().(*net.UDPAddr)
-
-	candidateIP := actualAddr.IP
-	if candidateIP.IsUnspecified() {
-		probe, dialErr := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(8, 8, 8, 8), Port: 53})
-		if dialErr == nil {
-			if localAddr, ok := probe.LocalAddr().(*net.UDPAddr); ok && !localAddr.IP.IsUnspecified() {
-				candidateIP = localAddr.IP
+	// Best-effort IPv6 wildcard bind (only if globally routable IPv6 is available).
+	if probe6, dialErr := net.DialUDP("udp6", nil, &net.UDPAddr{IP: net.ParseIP("2001:4860:4860::8888"), Port: 53}); dialErr == nil {
+		var ip6 net.IP
+		if localAddr, ok := probe6.LocalAddr().(*net.UDPAddr); ok && localAddr.IP != nil {
+			if localAddr.IP.To4() == nil && localAddr.IP.IsGlobalUnicast() && !localAddr.IP.IsPrivate() {
+				ip6 = localAddr.IP
 			}
-			_ = probe.Close()
+		}
+		_ = probe6.Close()
+
+		if ip6 != nil && !a.isExcludedSubnet(ip6) {
+			if conn6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.IPv6zero, Port: 0}); err == nil {
+				actualAddr := conn6.LocalAddr().(*net.UDPAddr)
+				c := &Candidate{
+					Type:       CandidateHost,
+					Foundation: "host_wildcard_v6",
+					Component:  1,
+					Address:    ip6,
+					Port:       actualAddr.Port,
+					Conn:       conn6,
+				}
+				c.calculatePriority()
+
+				a.mu.Lock()
+				a.localCandidates = append(a.localCandidates, c)
+				a.mu.Unlock()
+				a.debugf("host candidate (wildcard v6): %s", c.String())
+				added++
+			}
 		}
 	}
 
-	c := &Candidate{
-		Type:       CandidateHost,
-		Foundation: "host_wildcard",
-		Component:  1,
-		Address:    candidateIP,
-		Port:       actualAddr.Port,
-		Conn:       conn,
+	if added == 0 {
+		return fmt.Errorf("wildcard bind failed for both IPv4 and IPv6")
 	}
-	c.calculatePriority()
-
-	a.mu.Lock()
-	a.localCandidates = append(a.localCandidates, c)
-	a.mu.Unlock()
-
-	a.debugf("host candidate (wildcard): %s", c.String())
 	return nil
 }
 

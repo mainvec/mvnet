@@ -341,20 +341,71 @@ func (msg *stunMessage) getPriority() (uint32, bool) {
 }
 
 // createXorMappedAddressAttribute creates an XOR-MAPPED-ADDRESS STUN attribute
-// for a binding response.
+// for a binding response (supports both IPv4 and IPv6 per RFC 5389 §15.2).
 func createXorMappedAddressAttribute(addr *net.UDPAddr, transID [12]byte) stunAttribute {
-	value := make([]byte, 8)
-	binary.BigEndian.PutUint16(value[0:2], 1) // IPv4 family
-	binary.BigEndian.PutUint16(value[2:4], uint16(addr.Port)^0x2112)
+	if ip4 := addr.IP.To4(); ip4 != nil {
+		value := make([]byte, 8)
+		binary.BigEndian.PutUint16(value[0:2], 0x0001) // IPv4 family
+		binary.BigEndian.PutUint16(value[2:4], uint16(addr.Port)^uint16(stunMagicCookie>>16))
 
-	cookie := []byte{0x21, 0x12, 0xA4, 0x42}
-	ip4 := addr.IP.To4()
-	for i := 0; i < 4; i++ {
-		value[4+i] = ip4[i] ^ cookie[i]
+		cookie := []byte{0x21, 0x12, 0xA4, 0x42}
+		for i := 0; i < 4; i++ {
+			value[4+i] = ip4[i] ^ cookie[i]
+		}
+		return stunAttribute{
+			attrType: stunAttrXorMappedAddr,
+			length:   8,
+			value:    value,
+		}
+	}
+
+	ip16 := addr.IP.To16()
+	value := make([]byte, 20)
+	binary.BigEndian.PutUint16(value[0:2], 0x0002) // IPv6 family
+	binary.BigEndian.PutUint16(value[2:4], uint16(addr.Port)^uint16(stunMagicCookie>>16))
+
+	var xorKey [16]byte
+	binary.BigEndian.PutUint32(xorKey[0:4], stunMagicCookie)
+	copy(xorKey[4:16], transID[:])
+	for i := 0; i < 16; i++ {
+		value[4+i] = ip16[i] ^ xorKey[i]
 	}
 	return stunAttribute{
 		attrType: stunAttrXorMappedAddr,
-		length:   8,
+		length:   20,
 		value:    value,
+	}
+}
+
+// parseXorMappedAddressAttribute decodes an XOR-MAPPED-ADDRESS attribute into a *net.UDPAddr.
+func parseXorMappedAddressAttribute(attr stunAttribute, transID [12]byte) (*net.UDPAddr, error) {
+	if len(attr.value) < 8 {
+		return nil, fmt.Errorf("XOR-MAPPED-ADDRESS too short: %d", len(attr.value))
+	}
+	family := binary.BigEndian.Uint16(attr.value[0:2])
+	port := int(binary.BigEndian.Uint16(attr.value[2:4]) ^ uint16(stunMagicCookie>>16))
+
+	switch family {
+	case 0x0001: // IPv4
+		cookie := []byte{0x21, 0x12, 0xA4, 0x42}
+		ip := make(net.IP, 4)
+		for i := 0; i < 4; i++ {
+			ip[i] = attr.value[4+i] ^ cookie[i]
+		}
+		return &net.UDPAddr{IP: ip, Port: port}, nil
+	case 0x0002: // IPv6
+		if len(attr.value) < 20 {
+			return nil, fmt.Errorf("IPv6 XOR-MAPPED-ADDRESS too short: %d", len(attr.value))
+		}
+		var xorKey [16]byte
+		binary.BigEndian.PutUint32(xorKey[0:4], stunMagicCookie)
+		copy(xorKey[4:16], transID[:])
+		ip := make(net.IP, 16)
+		for i := 0; i < 16; i++ {
+			ip[i] = attr.value[4+i] ^ xorKey[i]
+		}
+		return &net.UDPAddr{IP: ip, Port: port}, nil
+	default:
+		return nil, fmt.Errorf("unsupported XOR-MAPPED-ADDRESS family: %#x", family)
 	}
 }

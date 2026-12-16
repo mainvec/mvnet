@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -1169,5 +1170,175 @@ func TestPreAnswerStartListening(t *testing.T) {
 	}
 	if pairB == nil || !pairB.Nominated {
 		t.Fatalf("expected nominated pair on controlled agent, got %v", pairB)
+	}
+}
+
+// ---------- Issue #14: IPv6 Candidate Gathering & STUN ----------
+
+func TestXorMappedAddressIPv4AndIPv6RoundTrip(t *testing.T) {
+	transID := generateTransactionID()
+
+	cases := []struct {
+		name string
+		addr *net.UDPAddr
+	}{
+		{"IPv4", &net.UDPAddr{IP: net.ParseIP("203.0.113.42"), Port: 54321}},
+		{"IPv6", &net.UDPAddr{IP: net.ParseIP("2001:db8:85a3::8a2e:370:7334"), Port: 61234}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			attr := createXorMappedAddressAttribute(tc.addr, transID)
+			got, err := parseXorMappedAddressAttribute(attr, transID)
+			if err != nil {
+				t.Fatalf("parseXorMappedAddressAttribute: %v", err)
+			}
+			if !got.IP.Equal(tc.addr.IP) || got.Port != tc.addr.Port {
+				t.Fatalf("got %s, want %s", got, tc.addr)
+			}
+		})
+	}
+}
+
+func TestCrossFamilyPairsExcluded(t *testing.T) {
+	conn4, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn4.Close()
+
+	conn6, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.ParseIP("::1"), Port: 0})
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer conn6.Close()
+
+	c4 := &Candidate{
+		Type: CandidateHost, Foundation: "v4", Component: 1,
+		Address: net.ParseIP("192.168.1.10"), Port: conn4.LocalAddr().(*net.UDPAddr).Port, Conn: conn4,
+	}
+	c4.calculatePriority()
+	c6 := &Candidate{
+		Type: CandidateHost, Foundation: "v6", Component: 1,
+		Address: net.ParseIP("2001:db8::1"), Port: conn6.LocalAddr().(*net.UDPAddr).Port, Conn: conn6,
+	}
+	c6.calculatePriority()
+
+	r4 := Candidate{Type: CandidateHost, Foundation: "rv4", Component: 1, Address: net.ParseIP("192.168.1.20"), Port: 40000}
+	r4.calculatePriority()
+	r6 := Candidate{Type: CandidateHost, Foundation: "rv6", Component: 1, Address: net.ParseIP("2001:db8::2"), Port: 40001}
+	r6.calculatePriority()
+
+	agent := NewAgent(DefaultConfig(), RoleControlling)
+	agent.localCandidates = []*Candidate{c4, c6}
+	agent.AddRemoteCandidates([]Candidate{r4, r6})
+	agent.formCandidatePairs()
+
+	// Only 2 matching-family pairs (v4->v4, v6->v6), never 4.
+	if len(agent.checklist) != 2 {
+		t.Fatalf("expected 2 same-family pairs, got %d", len(agent.checklist))
+	}
+	for _, p := range agent.checklist {
+		if (p.Local.Address.To4() != nil) != (p.Remote.Address.To4() != nil) {
+			t.Errorf("mismatched IP family pair: %s", p.String())
+		}
+	}
+}
+
+func TestCandidateStringIPv6(t *testing.T) {
+	c := &Candidate{
+		Type:     CandidateHost,
+		Address:  net.ParseIP("2001:db8::1"),
+		Port:     12345,
+		Priority: 100,
+	}
+	got := c.String()
+	if !strings.Contains(got, "[2001:db8::1]:12345") {
+		t.Errorf("Candidate.String() = %q, want bracketed IPv6 host:port", got)
+	}
+}
+
+func TestLocalIPv6ICE(t *testing.T) {
+	connA, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.ParseIP("::1"), Port: 0})
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	connB, err := net.ListenUDP("udp6", &net.UDPAddr{IP: net.ParseIP("::1"), Port: 0})
+	if err != nil {
+		connA.Close()
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+
+	cfg := DefaultConfig()
+	cfg.STUNServers = nil
+	cfg.CheckTimeout = 2 * time.Second
+	cfg.NominationTimeout = 5 * time.Second
+
+	agentA := NewAgent(cfg, RoleControlling)
+	defer agentA.Close()
+	agentB := NewAgent(cfg, RoleControlled)
+	defer agentB.Close()
+
+	cA := &Candidate{
+		Type: CandidateHost, Foundation: "v6_a", Component: 1,
+		Address: net.ParseIP("::1"), Port: connA.LocalAddr().(*net.UDPAddr).Port, Conn: connA,
+	}
+	cA.calculatePriority()
+	cB := &Candidate{
+		Type: CandidateHost, Foundation: "v6_b", Component: 1,
+		Address: net.ParseIP("::1"), Port: connB.LocalAddr().(*net.UDPAddr).Port, Conn: connB,
+	}
+	cB.calculatePriority()
+
+	agentA.localCandidates = []*Candidate{cA}
+	agentB.localCandidates = []*Candidate{cB}
+
+	ufragA, pwdA := agentA.GetLocalCredentials()
+	ufragB, pwdB := agentB.GetLocalCredentials()
+	agentA.SetRemoteCredentials(ufragB, pwdB)
+	agentA.AddRemoteCandidates(agentB.GetLocalCandidates())
+	agentB.SetRemoteCredentials(ufragA, pwdA)
+	agentB.AddRemoteCandidates(agentA.GetLocalCandidates())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	type res struct {
+		pair *CandidatePair
+		err  error
+	}
+	chA := make(chan res, 1)
+	chB := make(chan res, 1)
+
+	go func() {
+		p, err := agentA.RunChecks(ctx)
+		chA <- res{p, err}
+	}()
+	go func() {
+		p, err := agentB.RunChecks(ctx)
+		chB <- res{p, err}
+	}()
+
+	resA := <-chA
+	resB := <-chB
+	if resA.err != nil {
+		t.Fatalf("agent A IPv6 RunChecks: %v", resA.err)
+	}
+	if resB.err != nil {
+		t.Fatalf("agent B IPv6 RunChecks: %v", resB.err)
+	}
+
+	msg := []byte("ipv6-ice-ok")
+	if _, err := resA.pair.Local.Conn.WriteToUDP(msg, resA.pair.Remote.addr()); err != nil {
+		t.Fatalf("send IPv6 payload: %v", err)
+	}
+	buf := make([]byte, 1500)
+	_ = resB.pair.Local.Conn.SetReadDeadline(time.Now().Add(time.Second))
+	n, _, err := resB.pair.Local.Conn.ReadFromUDP(buf)
+	if err != nil {
+		t.Fatalf("recv IPv6 payload: %v", err)
+	}
+	if string(buf[:n]) != string(msg) {
+		t.Errorf("received %q want %q", buf[:n], msg)
 	}
 }
