@@ -1,0 +1,17 @@
+name: Workflow
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  pr-title:
+    uses: mainvec/.github/.github/workflows/pr-title.yml@v1
+    with:
+      disallow_changelog_in_feature_prs: true
+  plans:
+    uses: mainvec/.github/.github/workflows/plan-lint.yml@v1
