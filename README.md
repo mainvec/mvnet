@@ -67,4 +67,4 @@ required checks. Please report security issues according to
 
 ## License
 
-This project is available under the [MIT License](./LICENSE).
+This project is available under the [Apache License 2.0](./LICENSE).
